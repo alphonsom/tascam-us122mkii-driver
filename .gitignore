@@ -1,0 +1,24 @@
+# Kernel module build artifacts
+*.o
+*.o.*
+*.ko
+*.ko.*
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+*.symvers
+Module.symvers
+modules.order
+.module-common.o
+.tmp_versions/
+*.order
+
+# Reference clone of the upstream project (not ours to redistribute here)
+/ref/
+
+# Editor / tooling
+/.claude/
+*.swp
+*~
