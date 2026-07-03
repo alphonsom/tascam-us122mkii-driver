@@ -71,6 +71,7 @@ struct tascam_us122mkii {
 	int usb_stream_running;
 	int capture_is_running;
 	int playback_is_running;
+	int midi_hold;
 
 	unsigned int current_rate;
 	unsigned int accum;
@@ -292,6 +293,71 @@ static void capture_complete(struct urb *urb)
 	usb_submit_urb(urb, GFP_ATOMIC);
 }
 
+/*
+ * Start the isochronous audio stream (idempotent). Caller must hold
+ * tascam->lock. The device only emits data on its MIDI-IN bulk endpoint while
+ * this stream is running, so MIDI open holds it too via midi_hold.
+ */
+static int __start_usb_stream_locked(struct tascam_us122mkii *tascam)
+{
+	int i, err;
+
+	if (tascam->usb_stream_running)
+		return 0;
+
+	tascam->usb_stream_running = 1;
+	for (i = 0; i < NUM_URBS; i++) {
+		usb_anchor_urb(tascam->pump_urbs[i], &tascam->pump_anchor);
+		err = usb_submit_urb(tascam->pump_urbs[i], GFP_ATOMIC);
+		if (err < 0) {
+			tascam->usb_stream_running = 0;
+			return err;
+		}
+		usb_anchor_urb(tascam->capture_urbs[i], &tascam->capture_anchor);
+		err = usb_submit_urb(tascam->capture_urbs[i], GFP_ATOMIC);
+		if (err < 0) {
+			tascam->usb_stream_running = 0;
+			return err;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Decide whether the stream may be torn down: only when no PCM substream and
+ * no MIDI user still needs it. Caller must hold tascam->lock. If this returns
+ * true, the caller must kill both URB anchors WITHOUT the lock held (killing
+ * anchored URBs can sleep).
+ */
+static bool __stream_should_stop_locked(struct tascam_us122mkii *tascam)
+{
+	if (!tascam->usb_stream_running)
+		return false;
+	if (tascam->capture_substream || tascam->playback_substream)
+		return false;
+	if (tascam->midi_hold > 0)
+		return false;
+
+	tascam->usb_stream_running = 0;
+	return true;
+}
+
+/* Process-context helper: stop the stream if nothing needs it anymore. */
+static void tascam_stop_stream_if_idle(struct tascam_us122mkii *tascam)
+{
+	unsigned long flags;
+	bool kill;
+
+	spin_lock_irqsave(&tascam->lock, flags);
+	kill = __stream_should_stop_locked(tascam);
+	spin_unlock_irqrestore(&tascam->lock, flags);
+
+	if (kill) {
+		usb_kill_anchored_urbs(&tascam->pump_anchor);
+		usb_kill_anchored_urbs(&tascam->capture_anchor);
+	}
+}
+
 static int pcm_open(struct snd_pcm_substream *substream)
 {
 	struct tascam_us122mkii *tascam = snd_pcm_substream_chip(substream);
@@ -335,13 +401,13 @@ static int pcm_close(struct snd_pcm_substream *substream)
 		tascam->playback_is_running = 0;
 	}
 
-	if (!tascam->capture_substream && !tascam->playback_substream) {
-		tascam->usb_stream_running = 0;
+	{
+		bool kill = __stream_should_stop_locked(tascam);
 		spin_unlock_irq(&tascam->lock);
-		usb_kill_anchored_urbs(&tascam->pump_anchor);
-		usb_kill_anchored_urbs(&tascam->capture_anchor);
-	} else {
-		spin_unlock_irq(&tascam->lock);
+		if (kill) {
+			usb_kill_anchored_urbs(&tascam->pump_anchor);
+			usb_kill_anchored_urbs(&tascam->capture_anchor);
+		}
 	}
 	return 0;
 }
@@ -369,7 +435,7 @@ static int pcm_prepare(struct snd_pcm_substream *substream)
 static int pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct tascam_us122mkii *tascam = snd_pcm_substream_chip(substream);
-	int i, err = 0;
+	int err = 0;
 
 	spin_lock(&tascam->lock);
 
@@ -380,22 +446,10 @@ static int pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 		else
 			tascam->playback_is_running = 1;
 
-		if (!tascam->usb_stream_running) {
-			tascam->usb_stream_running = 1;
-			for (i = 0; i < NUM_URBS; i++) {
-				usb_anchor_urb(tascam->pump_urbs[i], &tascam->pump_anchor);
-				if ((err = usb_submit_urb(tascam->pump_urbs[i], GFP_ATOMIC)) < 0) {
-					tascam->usb_stream_running = 0;
-					spin_unlock(&tascam->lock);
-					return err;
-				}
-				usb_anchor_urb(tascam->capture_urbs[i], &tascam->capture_anchor);
-				if ((err = usb_submit_urb(tascam->capture_urbs[i], GFP_ATOMIC)) < 0) {
-					tascam->usb_stream_running = 0;
-					spin_unlock(&tascam->lock);
-					return err;
-				}
-			}
+		err = __start_usb_stream_locked(tascam);
+		if (err < 0) {
+			spin_unlock(&tascam->lock);
+			return err;
 		}
 		break;
 
@@ -550,9 +604,22 @@ static void tascam_midi_input_trigger(struct snd_rawmidi_substream *sub, int up)
 static int tascam_midi_open(struct snd_rawmidi_substream *substream)
 {
 	struct tascam_us122mkii *tascam = substream->rmidi->private_data;
+	unsigned long flags;
+	int err;
+
+	/*
+	 * The device only clocks its MIDI endpoints while the isochronous audio
+	 * stream is running, so hold that stream open for the life of the MIDI
+	 * port (a silent "ghost" stream if no PCM is active).
+	 */
+	spin_lock_irqsave(&tascam->lock, flags);
+	tascam->midi_hold++;
+	err = __start_usb_stream_locked(tascam);
+	spin_unlock_irqrestore(&tascam->lock, flags);
+	if (err < 0)
+		goto unhold;
 
 	if (substream->stream == SNDRV_RAWMIDI_STREAM_OUTPUT) {
-		unsigned long flags;
 		spin_lock_irqsave(&tascam->midi_lock, flags);
 		tascam->midi_out_active = false;
 		spin_unlock_irqrestore(&tascam->midi_lock, flags);
@@ -560,20 +627,36 @@ static int tascam_midi_open(struct snd_rawmidi_substream *substream)
 		usb_anchor_urb(tascam->midi_in_urb, &tascam->midi_anchor);
 		if (usb_submit_urb(tascam->midi_in_urb, GFP_KERNEL) < 0) {
 			usb_unanchor_urb(tascam->midi_in_urb);
-			return -EIO;
+			err = -EIO;
+			goto unhold;
 		}
 	}
 
 	return 0;
+
+unhold:
+	spin_lock_irqsave(&tascam->lock, flags);
+	if (tascam->midi_hold > 0)
+		tascam->midi_hold--;
+	spin_unlock_irqrestore(&tascam->lock, flags);
+	tascam_stop_stream_if_idle(tascam);
+	return err;
 }
 
 static int tascam_midi_close(struct snd_rawmidi_substream *substream)
 {
 	struct tascam_us122mkii *tascam = substream->rmidi->private_data;
+	unsigned long flags;
 
 	if (substream->stream == SNDRV_RAWMIDI_STREAM_INPUT)
 		usb_kill_urb(tascam->midi_in_urb);
 
+	spin_lock_irqsave(&tascam->lock, flags);
+	if (tascam->midi_hold > 0)
+		tascam->midi_hold--;
+	spin_unlock_irqrestore(&tascam->lock, flags);
+
+	tascam_stop_stream_if_idle(tascam);
 	return 0;
 }
 
