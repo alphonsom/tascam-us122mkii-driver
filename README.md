@@ -60,6 +60,39 @@ Quick playback test (replace `hw:X` with the card number from `aplay -l`):
 speaker-test -D hw:CARD=US122MKII -c 2 -r 48000 -F S32_LE -t sine
 ```
 
+## Configuration (`us122ctl`)
+
+The interface's gain, 48V phantom power and monitor mix are **physical**
+controls on the unit — there are no software mixer controls to expose. What
+*is* configurable in software is the sample rate and the buffer/latency, both
+handled at the PipeWire level. `us122ctl` is a small interactive menu for that:
+
+```bash
+./us122ctl
+```
+
+```
+  TASCAM US-122MKII  —  configuration
+  ────────────────────────────────────────
+  Device      : connected
+  Sample rate : 48000 Hz
+  Latency     : 512 frames  (10.7 ms/period)
+  Default dev : yes
+  Persisted   : yes
+  ────────────────────────────────────────
+   [S] sample rate   [L] latency   [D] toggle default
+   [R] reset to auto [Q] quit
+```
+
+- **Sample rate** — 44100 / 48000 / 88200 / 96000 Hz
+- **Latency** — buffer size in frames per period
+- **Default device** — make the TASCAM the default sink + source
+- **Reset** — return to automatic behaviour
+
+Changes apply live (via `pw-metadata`/`wpctl`) and are persisted in
+`~/.config/pipewire/pipewire.conf.d/99-us122mkii.conf`, so they survive a
+PipeWire restart or reboot. No root required. Requires PipeWire + WirePlumber.
+
 ## Unload / uninstall
 
 ```bash

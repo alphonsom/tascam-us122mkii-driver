@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+#
+# us122ctl - interactive configuration for the TASCAM US-122MKII under PipeWire.
+#
+# Covers the only software-configurable parameters on this interface:
+#   * sample rate   (44100 / 48000 / 88200 / 96000 Hz)
+#   * latency       (buffer/quantum in frames)
+#   * default device toggle
+#
+# Input gain, 48V phantom power and monitor mix are PHYSICAL controls on the
+# unit and cannot be set in software.
+#
+# Changes are applied live (pw-metadata / wpctl) and persisted in a PipeWire
+# drop-in config so they survive a restart or reboot. No root required.
+#
+set -u
+
+RATES=(44100 48000 88200 96000)
+QUANTUMS=(64 128 256 512 1024 2048)
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
+CONF_FILE="$CONF_DIR/99-us122mkii.conf"
+
+# --- device discovery -------------------------------------------------------
+
+# Match only the node listing (id directly precedes the node name), not the
+# "Default Configured Devices" footer which lists the class before the name.
+_sink_line()   { wpctl status 2>/dev/null | grep -iE '[0-9]+\. alsa_output.*tascam'; }
+_source_line() { wpctl status 2>/dev/null | grep -iE '[0-9]+\. alsa_input.*tascam'; }
+
+sink_id()   { _sink_line   | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' | head -1; }
+source_id() { _source_line | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' | head -1; }
+
+device_present()  { [ -n "$(sink_id)" ]; }
+sink_is_default() { _sink_line | grep -q '\*'; }
+
+# --- pipewire settings ------------------------------------------------------
+
+pw_get() { # key -> value
+	pw-metadata -n settings 2>/dev/null | sed -nE "s/.*key:'$1' value:'([^']*)'.*/\1/p" | tail -1
+}
+
+effective_rate() {
+	local fr; fr="$(pw_get clock.force-rate)"
+	if [ -n "$fr" ] && [ "$fr" != "0" ]; then echo "$fr"; else pw_get clock.rate; fi
+}
+
+effective_quantum() {
+	local fq; fq="$(pw_get clock.force-quantum)"
+	if [ -n "$fq" ] && [ "$fq" != "0" ]; then echo "$fq"; else pw_get clock.quantum; fi
+}
+
+# --- apply / persist --------------------------------------------------------
+
+apply_live() { # rate quantum
+	local r="$1" q="$2"
+	[ -n "$r" ] && pw-metadata -n settings 0 clock.force-rate    "$r" >/dev/null 2>&1
+	[ -n "$q" ] && pw-metadata -n settings 0 clock.force-quantum "$q" >/dev/null 2>&1
+}
+
+write_conf() { # rate quantum
+	local r="$1" q="$2"
+	mkdir -p "$CONF_DIR"
+	cat > "$CONF_FILE" <<EOF
+# Managed by us122ctl - TASCAM US-122MKII PipeWire settings.
+# Delete this file (or use us122ctl -> Reset) to return to automatic behaviour.
+context.properties = {
+    default.clock.rate          = $r
+    default.clock.allowed-rates = [ $r ]
+    default.clock.quantum       = $q
+    default.clock.min-quantum   = $q
+    default.clock.max-quantum   = $q
+}
+EOF
+}
+
+reset_all() {
+	rm -f "$CONF_FILE"
+	pw-metadata -n settings 0 clock.force-rate    0 >/dev/null 2>&1
+	pw-metadata -n settings 0 clock.force-quantum 0 >/dev/null 2>&1
+}
+
+# --- ui helpers -------------------------------------------------------------
+
+c_bold=$'\e[1m'; c_dim=$'\e[2m'; c_grn=$'\e[32m'; c_ylw=$'\e[33m'; c_rst=$'\e[0m'
+
+clear_screen() { printf '\033[H\033[2J'; }
+
+pick() { # prompt, then options... -> echoes chosen value (only) on stdout
+	local prompt="$1"; shift
+	local opts=("$@") i
+	# All UI goes to stderr so command substitution captures only the value.
+	{
+		echo
+		echo "  $prompt"
+		for i in "${!opts[@]}"; do printf "    %d) %s\n" $((i+1)) "${opts[$i]}"; done
+		printf "    0) cancel\n  > "
+	} >&2
+	local choice; read -r choice
+	[[ "$choice" =~ ^[0-9]+$ ]] || { echo ""; return; }
+	(( choice >= 1 && choice <= ${#opts[@]} )) && echo "${opts[$((choice-1))]}" || echo ""
+}
+
+status_screen() {
+	clear_screen
+	local r q ms def present
+	present="no"; def="no"
+	if device_present; then present="yes"; sink_is_default && def="yes"; fi
+	r="$(effective_rate)"; q="$(effective_quantum)"
+	if [ -n "$r" ] && [ -n "$q" ] && [ "$r" != "0" ]; then
+		ms=$(awk "BEGIN{printf \"%.1f\", $q/$r*1000}")
+	else ms="?"; fi
+
+	echo "${c_bold}  TASCAM US-122MKII  —  configuration${c_rst}"
+	echo "  ${c_dim}────────────────────────────────────────${c_rst}"
+	if [ "$present" = "yes" ]; then
+		printf "  Device      : ${c_grn}connected${c_rst}\n"
+	else
+		printf "  Device      : ${c_ylw}not detected${c_rst} (plug it in / load the driver)\n"
+	fi
+	printf "  Sample rate : ${c_bold}%s${c_rst} Hz\n" "${r:-?}"
+	printf "  Latency     : ${c_bold}%s${c_rst} frames  ${c_dim}(%s ms/period)${c_rst}\n" "${q:-?}" "$ms"
+	printf "  Default dev : %s\n" "$def"
+	if [ -f "$CONF_FILE" ]; then
+		printf "  Persisted   : ${c_grn}yes${c_rst}  ${c_dim}(%s)${c_rst}\n" "$CONF_FILE"
+	else
+		printf "  Persisted   : no ${c_dim}(automatic)${c_rst}\n"
+	fi
+	echo "  ${c_dim}────────────────────────────────────────${c_rst}"
+	echo "   [S] sample rate   [L] latency   [D] toggle default"
+	echo "   [R] reset to auto [Q] quit"
+}
+
+# --- main -------------------------------------------------------------------
+
+if ! command -v pw-metadata >/dev/null || ! command -v wpctl >/dev/null; then
+	echo "pw-metadata / wpctl not found - is PipeWire installed and running?" >&2
+	exit 1
+fi
+
+while true; do
+	status_screen
+	read -rp "  > " key
+	case "${key,,}" in
+		s)
+			sel="$(pick 'Sample rate (Hz):' "${RATES[@]}")"
+			[ -z "$sel" ] && continue
+			q="$(effective_quantum)"; [ -z "$q" ] || [ "$q" = "0" ] && q=512
+			apply_live "$sel" ""
+			write_conf "$sel" "$q"
+			echo "  set rate -> $sel Hz (applied + saved)"; sleep 1
+			;;
+		l)
+			sel="$(pick 'Latency (frames per period):' "${QUANTUMS[@]}")"
+			[ -z "$sel" ] && continue
+			r="$(effective_rate)"; [ -z "$r" ] || [ "$r" = "0" ] && r=48000
+			apply_live "" "$sel"
+			write_conf "$r" "$sel"
+			echo "  set latency -> $sel frames (applied + saved)"; sleep 1
+			;;
+		d)
+			if device_present; then
+				si="$(sink_id)"; so="$(source_id)"
+				[ -n "$si" ] && wpctl set-default "$si" >/dev/null 2>&1
+				[ -n "$so" ] && wpctl set-default "$so" >/dev/null 2>&1
+				echo "  TASCAM set as default sink + source"; sleep 1
+			else
+				echo "  device not detected"; sleep 1
+			fi
+			;;
+		r)
+			reset_all
+			echo "  reset to automatic (removed drop-in, cleared forced rate/quantum)"; sleep 1
+			;;
+		q|"") clear_screen; exit 0 ;;
+		*) ;;
+	esac
+done
