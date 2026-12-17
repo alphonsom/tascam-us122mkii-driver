@@ -5,7 +5,7 @@
 # Covers the only software-configurable parameters on this interface:
 #   * sample rate   (44100 / 48000 / 88200 / 96000 Hz)
 #   * latency       (buffer/quantum in frames)
-#   * default device toggle
+#   * default device (set TASCAM as default sink + source)
 #
 # Input gain, 48V phantom power and monitor mix are PHYSICAL controls on the
 # unit and cannot be set in software.
@@ -127,7 +127,7 @@ status_screen() {
 		printf "  Persisted   : no ${c_dim}(automatic)${c_rst}\n"
 	fi
 	echo "  ${c_dim}────────────────────────────────────────${c_rst}"
-	echo "   [S] sample rate   [L] latency   [D] toggle default"
+	echo "   [S] sample rate   [L] latency   [D] set default"
 	echo "   [R] reset to auto [Q] quit"
 }
 

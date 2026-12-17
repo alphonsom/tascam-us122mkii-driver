@@ -24,9 +24,9 @@ same bulk MIDI endpoints (`0x83` in / `0x04` out) and 9-byte packet framing.
   `linux-headers-$(uname -r)`
 - `build-essential` (gcc, make)
 
-The device is vendor-class, so the stock `snd-usb-audio` driver ignores it and
-no blacklisting is needed. (If your kernel ships `snd-usb-us122l` and it grabs
-the device, blacklist it — see below.)
+The device is vendor-class, so the stock `snd-usb-audio` driver ignores it.
+Mainline has no USB driver for TASCAM devices (its TASCAM support is
+firewire-only), so no blacklisting is needed.
 
 ## Build & install (one step)
 
@@ -80,7 +80,7 @@ handled at the PipeWire level. `us122ctl` is a small interactive menu for that:
   Default dev : yes
   Persisted   : yes
   ────────────────────────────────────────
-   [S] sample rate   [L] latency   [D] toggle default
+   [S] sample rate   [L] latency   [D] set default
    [R] reset to auto [Q] quit
 ```
 
@@ -99,14 +99,6 @@ PipeWire restart or reboot. No root required. Requires PipeWire + WirePlumber.
 sudo rmmod snd-usb-us122mkii
 sudo rm -rf /lib/modules/$(uname -r)/extra/us122mkii
 sudo depmod -a
-```
-
-## Blacklisting the stock driver (only if needed)
-
-```bash
-echo "blacklist snd_usb_us122l" | sudo tee /etc/modprobe.d/blacklist-us122l.conf
-sudo update-initramfs -u
-sudo reboot
 ```
 
 ## Protocol notes

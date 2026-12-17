@@ -20,5 +20,6 @@ modules.order
 
 # Editor / tooling
 /.claude/
+opencode.json
 *.swp
 *~

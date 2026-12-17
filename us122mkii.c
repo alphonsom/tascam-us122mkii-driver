@@ -25,6 +25,13 @@
 
 MODULE_AUTHOR("Serif Rami; US-122MKII adaptation");
 MODULE_DESCRIPTION("TASCAM US-122MKII audio/MIDI driver");
+/*
+ * "GPL" (not the SPDX "GPL-2.0-only") on purpose: 6.12's modpost
+ * (license_is_gpl_compatible(), include/linux/license.h) only accepts
+ * the legacy strings "GPL", "GPL v2" and the "Dual BSD/GPL" family,
+ * and would reject the SPDX form, breaking the build.  The exact
+ * version is pinned by the SPDX-License-Identifier line above.
+ */
 MODULE_LICENSE("GPL");
 
 #define USB_VID_TASCAM          0x0644
@@ -37,7 +44,6 @@ MODULE_LICENSE("GPL");
 
 #define BYTES_PER_FRAME         6
 #define MAX_PACKET_SIZE         78
-#define PACKET_SIZE_BASE        36
 
 #define NUM_URBS                4
 #define ISO_PACKETS_PER_URB     8
@@ -748,10 +754,14 @@ static int pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 static snd_pcm_uframes_t pcm_pointer(struct snd_pcm_substream *substream)
 {
 	struct tascam_us122mkii *tascam = snd_pcm_substream_chip(substream);
+
+	/*
+	 * The completion handlers update the hw pointers without taking
+	 * tascam->lock; keep this lockless read single-shot.
+	 */
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
-		return tascam->capture_hw_ptr;
-	else
-		return tascam->playback_hw_ptr;
+		return READ_ONCE(tascam->capture_hw_ptr);
+	return READ_ONCE(tascam->playback_hw_ptr);
 }
 
 static const struct snd_pcm_ops pcm_ops = {
@@ -857,6 +867,15 @@ static void tascam_midi_in_complete(struct urb *urb)
 	spin_unlock_irqrestore(&tascam->midi_lock, flags);
 
 	if (urb->actual_length == MIDI_PACKET_SIZE && sub) {
+		/*
+		 * The device pads the data bytes with 0xFD (cable-select
+		 * running status).  That assumption is device-specific and
+		 * unverified against the spec: a packet whose *first data
+		 * byte* is a legitimate 0xFD would be truncated to zero
+		 * bytes, and any other padding convention would leak the
+		 * marker byte into the stream.  (Known limitation; needs
+		 * hardware to verify the actual padding.)
+		 */
 		while (len < MIDI_DATA_BYTES && ((u8 *)urb->transfer_buffer)[len] != MIDI_PAD_BYTE)
 			len++;
 		if (len > 0)
@@ -987,9 +1006,13 @@ static int tascam_create_midi(struct tascam_us122mkii *tascam)
 	snd_rawmidi_set_ops(rmidi, SNDRV_RAWMIDI_STREAM_OUTPUT, &midi_out_ops);
 	snd_rawmidi_set_ops(rmidi, SNDRV_RAWMIDI_STREAM_INPUT, &midi_in_ops);
 
+	/*
+	 * No SNDRV_RAWMIDI_INFO_DUPLEX: the in and out substreams are
+	 * independent (separate endpoints), not a bidirectional pair on
+	 * one substream.
+	 */
 	rmidi->info_flags = SNDRV_RAWMIDI_INFO_OUTPUT |
-		SNDRV_RAWMIDI_INFO_INPUT |
-		SNDRV_RAWMIDI_INFO_DUPLEX;
+		SNDRV_RAWMIDI_INFO_INPUT;
 	tascam->rmidi = rmidi;
 
 	tascam->midi_out_urb = usb_alloc_urb(0, GFP_KERNEL);
@@ -1078,9 +1101,10 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 	init_usb_anchor(&tascam->capture_anchor);
 	init_usb_anchor(&tascam->midi_anchor);
 
-	strcpy(card->driver, "us122mkii");
-	strcpy(card->shortname, "TASCAM US-122MKII");
-	sprintf(card->longname, "%s at bus %d device %d", card->shortname, dev->bus->busnum, dev->devnum);
+	strscpy(card->driver, "us122mkii");
+	strscpy(card->shortname, "TASCAM US-122MKII");
+	scnprintf(card->longname, sizeof(card->longname),
+		  "%s at bus %d device %d", card->shortname, dev->bus->busnum, dev->devnum);
 
 	alloc_size = ISO_PACKETS_PER_URB * MAX_PACKET_SIZE;
 
@@ -1160,7 +1184,8 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 
 	err = tascam_create_midi(tascam);
 	if (err < 0) {
-		printk(KERN_WARNING "TASCAM: MIDI init failed (%d), continuing without MIDI\n", err);
+		dev_warn(&dev->dev, "TASCAM: MIDI init failed (%d), continuing without MIDI\n",
+			 err);
 		tascam->rmidi = NULL;
 	}
 
