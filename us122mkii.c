@@ -73,6 +73,32 @@ struct tascam_us122mkii {
 	int playback_is_running;
 	int midi_hold;
 
+	/*
+	 * Per-direction URB state (guarded by tascam->lock).
+	 *  pump_armed    - playback EP URBs are submitted / will be resubmitted
+	 *  capture_armed - capture EP URBs are submitted / will be resubmitted
+	 * A direction may be armed without its substream running (a silent
+	 * "ghost" stream, kept alive for the other direction or for MIDI).
+	 * usb_stream_running is 1 while either direction is armed.
+	 */
+	bool pump_armed;
+	bool capture_armed;
+
+	/*
+	 * Set in disconnect() before the URBs are killed; once set,
+	 * tascam_start_direction() refuses to (re)arm anything, so no URB can
+	 * outlive the disconnect cleanup.
+	 */
+	bool disconnected;
+
+	/*
+	 * Serializes arming (tascam_start_direction) with disarming +
+	 * usb_kill_anchored_urbs (pcm_hw_free, pcm_close,
+	 * tascam_stop_stream_if_idle, tascam_disconnect), which may sleep.
+	 * Process context only: URB completion handlers never take it.
+	 */
+	struct mutex stream_mutex;
+
 	unsigned int current_rate;
 	unsigned int accum;
 
@@ -151,7 +177,7 @@ static void playback_complete(struct urb *urb)
 
 	spin_lock_irqsave(&tascam->lock, flags);
 
-	if (!tascam->usb_stream_running) {
+	if (!tascam->pump_armed) {
 		spin_unlock_irqrestore(&tascam->lock, flags);
 		return;
 	}
@@ -207,12 +233,24 @@ static void playback_complete(struct urb *urb)
 		}
 	}
 
+	/*
+	 * Re-anchor while still holding the lock: giveback unanchors the URB
+	 * before this callback runs, and usb_submit_urb() alone does not put
+	 * it back into the anchor.  Being in the anchor (and visible under
+	 * tascam->lock, which the disarming side takes first) guarantees that
+	 * a concurrent usb_kill_anchored_urbs() sees this URB, waits for this
+	 * callback to finish, and rejects the resubmit below with -EPERM -
+	 * so the PCM buffer cannot be freed while we still reference it.
+	 */
+	usb_anchor_urb(urb, &tascam->pump_anchor);
+
 	spin_unlock_irqrestore(&tascam->lock, flags);
 
 	if (tascam->playback_is_running && substream)
 		snd_pcm_period_elapsed(substream);
 
-	usb_submit_urb(urb, GFP_ATOMIC);
+	if (usb_submit_urb(urb, GFP_ATOMIC) < 0)
+		usb_unanchor_urb(urb);
 }
 
 static void capture_complete(struct urb *urb)
@@ -231,7 +269,7 @@ static void capture_complete(struct urb *urb)
 
 	spin_lock_irqsave(&tascam->lock, flags);
 
-	if (!tascam->usb_stream_running) {
+	if (!tascam->capture_armed) {
 		spin_unlock_irqrestore(&tascam->lock, flags);
 		return;
 	}
@@ -285,42 +323,82 @@ static void capture_complete(struct urb *urb)
 		urb->iso_frame_desc[i].status = 0;
 	}
 
+	/* Re-anchor before resubmitting; see the note in playback_complete(). */
+	usb_anchor_urb(urb, &tascam->capture_anchor);
+
 	spin_unlock_irqrestore(&tascam->lock, flags);
 
 	if (tascam->capture_is_running && substream)
 		snd_pcm_period_elapsed(substream);
 
-	usb_submit_urb(urb, GFP_ATOMIC);
+	if (usb_submit_urb(urb, GFP_ATOMIC) < 0)
+		usb_unanchor_urb(urb);
 }
 
 /*
- * Start the isochronous audio stream (idempotent). Caller must hold
- * tascam->lock. The device only emits data on its MIDI-IN bulk endpoint while
- * this stream is running, so MIDI open holds it too via midi_hold.
+ * Arm and submit one direction's URBs (idempotent).  Caller must hold
+ * tascam->stream_mutex.  Process context only: the error path kills the
+ * anchor, which may sleep.
+ *
+ * The device expects the full isochronous stream (both endpoints) even when
+ * only one direction is actively streaming, so callers normally arm both
+ * directions; an unarmed direction carries silence (pump) or discards data
+ * (capture) while it is not running.  The device only emits data on its
+ * MIDI-IN bulk endpoint while this stream is running, so MIDI open arms it
+ * too and holds it via midi_hold.
  */
-static int __start_usb_stream_locked(struct tascam_us122mkii *tascam)
+static int __tascam_start_direction(struct tascam_us122mkii *tascam,
+				    struct urb *urbs[NUM_URBS],
+				    struct usb_anchor *anchor, bool *armed)
 {
-	int i, err;
+	int i, err = 0;
 
-	if (tascam->usb_stream_running)
+	if (tascam->disconnected)
 		return 0;
 
+	spin_lock_irq(&tascam->lock);
+	if (*armed) {
+		spin_unlock_irq(&tascam->lock);
+		return 0;
+	}
+	*armed = true;
 	tascam->usb_stream_running = 1;
+	spin_unlock_irq(&tascam->lock);
+
 	for (i = 0; i < NUM_URBS; i++) {
-		usb_anchor_urb(tascam->pump_urbs[i], &tascam->pump_anchor);
-		err = usb_submit_urb(tascam->pump_urbs[i], GFP_ATOMIC);
+		usb_anchor_urb(urbs[i], anchor);
+		err = usb_submit_urb(urbs[i], GFP_ATOMIC);
 		if (err < 0) {
-			tascam->usb_stream_running = 0;
-			return err;
-		}
-		usb_anchor_urb(tascam->capture_urbs[i], &tascam->capture_anchor);
-		err = usb_submit_urb(tascam->capture_urbs[i], GFP_ATOMIC);
-		if (err < 0) {
-			tascam->usb_stream_running = 0;
-			return err;
+			usb_unanchor_urb(urbs[i]);
+			break;
 		}
 	}
-	return 0;
+
+	if (err < 0) {
+		/* Reap the URBs already submitted in this call. */
+		usb_kill_anchored_urbs(anchor);
+		spin_lock_irq(&tascam->lock);
+		*armed = false;
+		tascam->usb_stream_running = tascam->pump_armed ||
+					     tascam->capture_armed;
+		spin_unlock_irq(&tascam->lock);
+		dev_err(&tascam->dev->dev,
+			"TASCAM: failed to submit URBs (%d)\n", err);
+	}
+	return err;
+}
+
+/* Public wrapper; see __tascam_start_direction(). */
+static int tascam_start_direction(struct tascam_us122mkii *tascam,
+				  struct urb *urbs[NUM_URBS],
+				  struct usb_anchor *anchor, bool *armed)
+{
+	int err;
+
+	mutex_lock(&tascam->stream_mutex);
+	err = __tascam_start_direction(tascam, urbs, anchor, armed);
+	mutex_unlock(&tascam->stream_mutex);
+	return err;
 }
 
 /*
@@ -338,16 +416,23 @@ static bool __stream_should_stop_locked(struct tascam_us122mkii *tascam)
 	if (tascam->midi_hold > 0)
 		return false;
 
+	tascam->pump_armed = false;
+	tascam->capture_armed = false;
 	tascam->usb_stream_running = 0;
 	return true;
 }
 
-/* Process-context helper: stop the stream if nothing needs it anymore. */
+/*
+ * Process-context helper: stop the stream if nothing needs it anymore.
+ * Takes stream_mutex so the disarm+kill is atomic against a concurrent
+ * tascam_start_direction().
+ */
 static void tascam_stop_stream_if_idle(struct tascam_us122mkii *tascam)
 {
 	unsigned long flags;
 	bool kill;
 
+	mutex_lock(&tascam->stream_mutex);
 	spin_lock_irqsave(&tascam->lock, flags);
 	kill = __stream_should_stop_locked(tascam);
 	spin_unlock_irqrestore(&tascam->lock, flags);
@@ -356,6 +441,7 @@ static void tascam_stop_stream_if_idle(struct tascam_us122mkii *tascam)
 		usb_kill_anchored_urbs(&tascam->pump_anchor);
 		usb_kill_anchored_urbs(&tascam->capture_anchor);
 	}
+	mutex_unlock(&tascam->stream_mutex);
 }
 
 static int pcm_open(struct snd_pcm_substream *substream)
@@ -388,27 +474,108 @@ static int pcm_open(struct snd_pcm_substream *substream)
 	return 0;
 }
 
-static int pcm_close(struct snd_pcm_substream *substream)
+/*
+ * The ALSA core frees this stream's DMA buffer right after this callback
+ * returns (snd_pcm_release_substream(): do_hw_free() ->
+ * snd_pcm_lib_free_pages(), and only then ops->close()), while URBs of the
+ * other direction may still be in flight - the stream is shared.  So by the
+ * time we return, no URB completion may reference this substream's runtime
+ * any more.
+ *
+ * Clear this direction's substream pointer, disarm the direction and
+ * synchronously kill its URBs, all under stream_mutex.  A completion that
+ * already passed the armed check re-anchors the URB under tascam->lock
+ * before returning, so the kill sees it, waits for the callback to finish,
+ * and rejects its resubmit with -EPERM; the buffer free is therefore safe.
+ *
+ * The substream pointer is cleared here (before the kill returns, not only
+ * in close()) so that a foreign caller - e.g. the other direction's
+ * trigger(START) or a MIDI open, which arms a silent "ghost" stream - can
+ * only ever re-arm this direction as a ghost that sees a NULL substream and
+ * never touches the freed runtime.
+ */
+static int pcm_hw_free(struct snd_pcm_substream *substream)
 {
 	struct tascam_us122mkii *tascam = snd_pcm_substream_chip(substream);
+	struct usb_anchor *anchor;
+	bool kill;
+
+	mutex_lock(&tascam->stream_mutex);
 
 	spin_lock_irq(&tascam->lock);
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		kill = tascam->capture_armed;
 		tascam->capture_substream = NULL;
 		tascam->capture_is_running = 0;
+		tascam->capture_armed = false;
+		anchor = &tascam->capture_anchor;
 	} else {
+		kill = tascam->pump_armed;
 		tascam->playback_substream = NULL;
 		tascam->playback_is_running = 0;
+		tascam->pump_armed = false;
+		anchor = &tascam->pump_anchor;
+	}
+	tascam->usb_stream_running = tascam->pump_armed ||
+				     tascam->capture_armed;
+	spin_unlock_irq(&tascam->lock);
+
+	if (kill)
+		usb_kill_anchored_urbs(anchor);
+
+	mutex_unlock(&tascam->stream_mutex);
+	return 0;
+}
+
+static int pcm_close(struct snd_pcm_substream *substream)
+{
+	struct tascam_us122mkii *tascam = snd_pcm_substream_chip(substream);
+	bool capture = (substream->stream == SNDRV_PCM_STREAM_CAPTURE);
+	bool running, kill;
+
+	/*
+	 * hw_free() (which the core ran just before this callback) already
+	 * cleared the substream pointer and stopped this direction's URBs
+	 * while the buffer was still valid; this callback only decides the
+	 * fate of the stream as a whole.
+	 */
+	mutex_lock(&tascam->stream_mutex);
+
+	spin_lock_irq(&tascam->lock);
+	running = tascam->usb_stream_running;
+	kill = __stream_should_stop_locked(tascam);
+	spin_unlock_irq(&tascam->lock);
+
+	if (kill) {
+		usb_kill_anchored_urbs(&tascam->pump_anchor);
+		usb_kill_anchored_urbs(&tascam->capture_anchor);
+		mutex_unlock(&tascam->stream_mutex);
+		return 0;
 	}
 
-	{
-		bool kill = __stream_should_stop_locked(tascam);
-		spin_unlock_irq(&tascam->lock);
-		if (kill) {
-			usb_kill_anchored_urbs(&tascam->pump_anchor);
-			usb_kill_anchored_urbs(&tascam->capture_anchor);
-		}
+	if (!running) {
+		/* Never streamed: nothing to tear down, nothing to keep up. */
+		mutex_unlock(&tascam->stream_mutex);
+		return 0;
 	}
+
+	/*
+	 * The stream must keep running for another consumer (the other PCM
+	 * direction or a held-open MIDI port).  Bring this direction back as
+	 * a silent ghost so the device sees the full isochronous stream
+	 * again.  The substream pointer is NULL now, so the ghost
+	 * completions only send silence / discard data and never touch the
+	 * (already freed) runtime.
+	 */
+	if (capture)
+		__tascam_start_direction(tascam, tascam->capture_urbs,
+					 &tascam->capture_anchor,
+					 &tascam->capture_armed);
+	else
+		__tascam_start_direction(tascam, tascam->pump_urbs,
+					 &tascam->pump_anchor,
+					 &tascam->pump_armed);
+	mutex_unlock(&tascam->stream_mutex);
 	return 0;
 }
 
@@ -422,9 +589,19 @@ static int pcm_prepare(struct snd_pcm_substream *substream)
 {
 	struct tascam_us122mkii *tascam = snd_pcm_substream_chip(substream);
 	spin_lock_irq(&tascam->lock);
-	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		/*
+		 * Re-claim the substream: hw_free() clears the pointer, which
+		 * is what makes the post-release ghost re-arm safe - but a
+		 * userspace HW_FREE ioctl on a still-open substream must not
+		 * leave it disowned.  prepare() always precedes
+		 * trigger(START), so by the time the URBs are armed the
+		 * pointer is valid again.
+		 */
+		tascam->capture_substream = substream;
 		tascam->capture_hw_ptr = 0;
-	else {
+	} else {
+		tascam->playback_substream = substream;
 		tascam->playback_hw_ptr = 0;
 		if (!tascam->usb_stream_running) tascam->accum = 0;
 	}
@@ -435,38 +612,53 @@ static int pcm_prepare(struct snd_pcm_substream *substream)
 static int pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct tascam_us122mkii *tascam = snd_pcm_substream_chip(substream);
+	bool capture = (substream->stream == SNDRV_PCM_STREAM_CAPTURE);
 	int err = 0;
 
-	spin_lock(&tascam->lock);
-
 	switch (cmd) {
-		case SNDRV_PCM_TRIGGER_START:
-			if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
-				tascam->capture_is_running = 1;
+	case SNDRV_PCM_TRIGGER_START:
+		spin_lock_irq(&tascam->lock);
+		if (capture)
+			tascam->capture_is_running = 1;
 		else
 			tascam->playback_is_running = 1;
+		spin_unlock_irq(&tascam->lock);
 
-		err = __start_usb_stream_locked(tascam);
+		/*
+		 * Arm both directions (the device wants the full stream);
+		 * tascam_start_direction() may sleep on its error path, so
+		 * it is not called with the spinlock held.
+		 */
+		err = tascam_start_direction(tascam, tascam->pump_urbs,
+					     &tascam->pump_anchor,
+					     &tascam->pump_armed);
+		if (!err)
+			err = tascam_start_direction(tascam,
+						     tascam->capture_urbs,
+						     &tascam->capture_anchor,
+						     &tascam->capture_armed);
 		if (err < 0) {
-			spin_unlock(&tascam->lock);
-			return err;
-		}
-		break;
-
-		case SNDRV_PCM_TRIGGER_STOP:
-			if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+			spin_lock_irq(&tascam->lock);
+			if (capture)
 				tascam->capture_is_running = 0;
+			else
+				tascam->playback_is_running = 0;
+			spin_unlock_irq(&tascam->lock);
+		}
+		return err;
+
+	case SNDRV_PCM_TRIGGER_STOP:
+		spin_lock_irq(&tascam->lock);
+		if (capture)
+			tascam->capture_is_running = 0;
 		else
 			tascam->playback_is_running = 0;
-		break;
+		spin_unlock_irq(&tascam->lock);
+		return 0;
 
-		default:
-			spin_unlock(&tascam->lock);
-			return -EINVAL;
+	default:
+		return -EINVAL;
 	}
-
-	spin_unlock(&tascam->lock);
-	return 0;
 }
 
 static snd_pcm_uframes_t pcm_pointer(struct snd_pcm_substream *substream)
@@ -483,6 +675,7 @@ static const struct snd_pcm_ops pcm_ops = {
 	.close = pcm_close,
 	.ioctl = snd_pcm_lib_ioctl,
 	.hw_params = pcm_hw_params,
+	.hw_free = pcm_hw_free,
 	.prepare = pcm_prepare,
 	.trigger = pcm_trigger,
 	.pointer = pcm_pointer,
@@ -614,8 +807,15 @@ static int tascam_midi_open(struct snd_rawmidi_substream *substream)
 	 */
 	spin_lock_irqsave(&tascam->lock, flags);
 	tascam->midi_hold++;
-	err = __start_usb_stream_locked(tascam);
 	spin_unlock_irqrestore(&tascam->lock, flags);
+
+	err = tascam_start_direction(tascam, tascam->pump_urbs,
+				     &tascam->pump_anchor,
+				     &tascam->pump_armed);
+	if (!err)
+		err = tascam_start_direction(tascam, tascam->capture_urbs,
+					     &tascam->capture_anchor,
+					     &tascam->capture_armed);
 	if (err < 0)
 		goto unhold;
 
@@ -736,7 +936,11 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 	tascam->card = card;
 	spin_lock_init(&tascam->lock);
 	spin_lock_init(&tascam->midi_lock);
+	mutex_init(&tascam->stream_mutex);
 	tascam->usb_stream_running = 0;
+	tascam->pump_armed = false;
+	tascam->capture_armed = false;
+	tascam->disconnected = false;
 	tascam->current_rate = 0;
 
 	init_usb_anchor(&tascam->pump_anchor);
@@ -821,9 +1025,25 @@ static void tascam_disconnect(struct usb_interface *intf)
 	if (!card) return;
 	tascam = card->private_data;
 
+	/*
+	 * Disarm first so in-flight completions neither touch the runtimes
+	 * nor resubmit; the anchor kills below then synchronously wait for
+	 * every completion to finish before the URBs are freed.  The
+	 * "disconnected" flag stops any close() running inside
+	 * snd_card_disconnect() below from re-arming a ghost stream, which
+	 * would race the URB free.
+	 *
+	 * stream_mutex is deliberately NOT held across snd_card_disconnect():
+	 * that call runs the close handlers, which take it.
+	 */
+	mutex_lock(&tascam->stream_mutex);
 	spin_lock_irq(&tascam->lock);
+	tascam->disconnected = true;
 	tascam->usb_stream_running = 0;
+	tascam->pump_armed = false;
+	tascam->capture_armed = false;
 	spin_unlock_irq(&tascam->lock);
+	mutex_unlock(&tascam->stream_mutex);
 
 	usb_kill_anchored_urbs(&tascam->pump_anchor);
 	usb_kill_anchored_urbs(&tascam->capture_anchor);
