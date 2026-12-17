@@ -893,16 +893,20 @@ static int tascam_create_midi(struct tascam_us122mkii *tascam)
 	tascam->rmidi = rmidi;
 
 	tascam->midi_out_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!tascam->midi_out_urb)
+		goto fail;
 	tascam->midi_in_urb = usb_alloc_urb(0, GFP_KERNEL);
-	if (!tascam->midi_out_urb || !tascam->midi_in_urb)
-		return -ENOMEM;
+	if (!tascam->midi_in_urb)
+		goto fail;
 
 	tascam->midi_out_buf = usb_alloc_coherent(tascam->dev, MIDI_PACKET_SIZE,
 						  GFP_KERNEL, &tascam->midi_out_urb->transfer_dma);
+	if (!tascam->midi_out_buf)
+		goto fail;
 	tascam->midi_in_buf = usb_alloc_coherent(tascam->dev, MIDI_PACKET_SIZE,
 						 GFP_KERNEL, &tascam->midi_in_urb->transfer_dma);
-	if (!tascam->midi_out_buf || !tascam->midi_in_buf)
-		return -ENOMEM;
+	if (!tascam->midi_in_buf)
+		goto fail;
 
 	usb_fill_bulk_urb(tascam->midi_out_urb, tascam->dev,
 			  usb_sndbulkpipe(tascam->dev, EP_MIDI_OUT),
@@ -917,6 +921,33 @@ static int tascam_create_midi(struct tascam_us122mkii *tascam)
 	tascam->midi_in_urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
 
 	return 0;
+
+fail:
+	/*
+	 * A partially created rawmidi device must not be left registered
+	 * with the card: the port would be exposed and opening it would
+	 * oops in tascam_midi_open() on the missing URBs.  Remove it from
+	 * the card's device list (this also frees the rawmidi itself); if
+	 * the probe continues, the MIDI port simply does not exist.
+	 */
+	dev_err(&tascam->dev->dev, "TASCAM: MIDI allocation failed, no MIDI port\n");
+	snd_device_free(tascam->card, rmidi);
+	tascam->rmidi = NULL;
+	if (tascam->midi_out_buf)
+		usb_free_coherent(tascam->dev, MIDI_PACKET_SIZE,
+				  tascam->midi_out_buf, tascam->midi_out_urb->transfer_dma);
+	if (tascam->midi_in_buf)
+		usb_free_coherent(tascam->dev, MIDI_PACKET_SIZE,
+				  tascam->midi_in_buf, tascam->midi_in_urb->transfer_dma);
+	if (tascam->midi_out_urb)
+		usb_free_urb(tascam->midi_out_urb);
+	if (tascam->midi_in_urb)
+		usb_free_urb(tascam->midi_in_urb);
+	tascam->midi_out_urb = NULL;
+	tascam->midi_in_urb = NULL;
+	tascam->midi_out_buf = NULL;
+	tascam->midi_in_buf = NULL;
+	return -ENOMEM;
 }
 
 static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *id)
@@ -951,14 +982,34 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 	strcpy(card->shortname, "TASCAM US-122MKII");
 	sprintf(card->longname, "%s at bus %d device %d", card->shortname, dev->bus->busnum, dev->devnum);
 
-	usb_set_interface(dev, 1, 1);
-	tascam_set_rate(tascam, 48000);
-
 	alloc_size = ISO_PACKETS_PER_URB * MAX_PACKET_SIZE;
+
+	err = usb_set_interface(dev, 1, 1);
+	if (err < 0) {
+		dev_err(&dev->dev, "TASCAM: failed to select interface 1 alt 1 (%d)\n",
+			err);
+		goto cleanup;
+	}
+
+	err = tascam_set_rate(tascam, 48000);
+	if (err < 0) {
+		dev_err(&dev->dev, "TASCAM: failed to set initial rate (%d)\n", err);
+		/* Back to the altsetting we found, so the device stays usable. */
+		usb_set_interface(dev, 1, 0);
+		goto cleanup;
+	}
 
 	for (i = 0; i < NUM_URBS; i++) {
 		tascam->pump_urbs[i] = usb_alloc_urb(ISO_PACKETS_PER_URB, GFP_KERNEL);
+		if (!tascam->pump_urbs[i]) {
+			err = -ENOMEM;
+			goto cleanup;
+		}
 		tascam->pump_urbs[i]->transfer_buffer = usb_alloc_coherent(dev, alloc_size, GFP_KERNEL, &tascam->pump_urbs[i]->transfer_dma);
+		if (!tascam->pump_urbs[i]->transfer_buffer) {
+			err = -ENOMEM;
+			goto cleanup;
+		}
 		memset(tascam->pump_urbs[i]->transfer_buffer, 0, alloc_size);
 
 		tascam->pump_urbs[i]->dev = dev;
@@ -975,7 +1026,15 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 		}
 
 		tascam->capture_urbs[i] = usb_alloc_urb(ISO_PACKETS_PER_URB, GFP_KERNEL);
+		if (!tascam->capture_urbs[i]) {
+			err = -ENOMEM;
+			goto cleanup;
+		}
 		tascam->capture_urbs[i]->transfer_buffer = usb_alloc_coherent(dev, alloc_size, GFP_KERNEL, &tascam->capture_urbs[i]->transfer_dma);
+		if (!tascam->capture_urbs[i]->transfer_buffer) {
+			err = -ENOMEM;
+			goto cleanup;
+		}
 
 		tascam->capture_urbs[i]->dev = dev;
 		tascam->capture_urbs[i]->context = tascam;
@@ -1012,6 +1071,44 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 	return 0;
 
 	cleanup:
+	/*
+	 * Free whatever was allocated so far.  The URBs were never
+	 * submitted (that only happens after a successful probe), so no
+	 * anchor kill is needed.  snd_card_free() releases the card's
+	 * registered devices (pcm, and rawmidi if tascam_create_midi()
+	 * completed); tascam_create_midi() already removed a failed
+	 * rawmidi device from the list, so it cannot be freed twice.
+	 */
+	for (i = 0; i < NUM_URBS; i++) {
+		if (tascam->pump_urbs[i]) {
+			if (tascam->pump_urbs[i]->transfer_buffer)
+				usb_free_coherent(dev, alloc_size,
+						  tascam->pump_urbs[i]->transfer_buffer,
+						  tascam->pump_urbs[i]->transfer_dma);
+			usb_free_urb(tascam->pump_urbs[i]);
+		}
+		if (tascam->capture_urbs[i]) {
+			if (tascam->capture_urbs[i]->transfer_buffer)
+				usb_free_coherent(dev, alloc_size,
+						  tascam->capture_urbs[i]->transfer_buffer,
+						  tascam->capture_urbs[i]->transfer_dma);
+			usb_free_urb(tascam->capture_urbs[i]);
+		}
+	}
+	if (tascam->midi_out_urb) {
+		if (tascam->midi_out_buf)
+			usb_free_coherent(dev, MIDI_PACKET_SIZE,
+					  tascam->midi_out_buf,
+					  tascam->midi_out_urb->transfer_dma);
+		usb_free_urb(tascam->midi_out_urb);
+	}
+	if (tascam->midi_in_urb) {
+		if (tascam->midi_in_buf)
+			usb_free_coherent(dev, MIDI_PACKET_SIZE,
+					  tascam->midi_in_buf,
+					  tascam->midi_in_urb->transfer_dma);
+		usb_free_urb(tascam->midi_in_urb);
+	}
 	snd_card_free(card);
 	return err;
 }
