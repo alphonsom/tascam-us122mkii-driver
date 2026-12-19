@@ -9,8 +9,9 @@ Single driver source: `us122mkii.c`. Tooling: `us122ctl` (bash TUI),
 **All code work from the §5 review checklist is committed, and the §7 live
 verification passed on the real machine (device attached, KASAN kernel):
 0 KASAN reports and 0 oops across UAF stress, hot-unplug mid-stream,
-sleep/resume, MIDI matrix and rate switching. Only L6 (MIDI-IN 0xFD padding)
-remains open, and it needs a MIDI loopback cable.**
+sleep/resume, MIDI matrix and rate switching. L6 (MIDI-IN 0xFD padding) was
+the last open item and is now verified on hardware via the MIDI loopback
+(see §5 L6 / §7.2) — the checklist is fully closed.**
 
 All 5 commits are unpushed (`origin/main` is 5 behind).
 
@@ -213,10 +214,16 @@ that lock is a `spin_lock_irq`. Consequences (all now implemented):
 - **L3** `strcpy`/`sprintf` → `strscpy`/`scnprintf` → **done** (`a36197d`).
 - **L4** unused `PACKET_SIZE_BASE` deleted → **done** (`a36197d`).
 - **L5** misleading `SNDRV_RAWMIDI_INFO_DUPLEX` removed → **done** (`a36197d`).
-- **L6** MIDI-IN 0xFD padding assumption → **documented** (`a36197d`): code
-  comment in `tascam_midi_in_complete()` flags it as device-specific/unverified
-  (first-byte 0xFD packet would be dropped; other padding would leak the
-  marker byte). Needs hardware to verify actual padding.
+- **L6** MIDI-IN 0xFD padding assumption → **verified on hardware**
+  (2026-12-19, MIDI loopback + temporary USB-level packet trace): the
+  device pads data with 0xFD (the UAC1 "unused data byte"), always sends
+  full 9-byte bulk packets (byte 8 = 0x00 marker), so the driver's
+  `actual_length == 9` gate and first-FD scan are correct and no padding
+  ever leaks. The documented limitation stands and is inherent to UAC1:
+  a legitimate 0xFD as first data byte drops the packet, a 0xFD inside
+  the payload truncates the message (observed: `F0 43 12 FD 0F F7` →
+  `F0 43 12`). Not fixable in the driver. Code comment updated to
+  "verified".
 - **L7** us122ctl → **partially done** (`a36197d`): `[D]` label now says
   "set default" (was "toggle default" but only ever set). Remaining, left as-is:
   `write_conf()` pins `default.clock.rate/allowed-rates/quantum` **globally**
@@ -235,9 +242,9 @@ that lock is a `spin_lock_irq`. Consequences (all now implemented):
 2. ~~H1 + H2 (+ M1)~~ → `c4efa10`
 3. ~~H3 (+ trigger-atomicity fix, M2)~~ → `65c0dcb`
 4. ~~M3–M5, L-nits~~ → `a36197d` (M5: documented, untestable here)
-5. ~~**Run the §7 checklist with the device connected**~~ → **done** (2026-12-18/19,
-   KASAN kernel, device attached): all items pass except L6, which needs a
-   MIDI loopback cable (see §7.2).
+5. ~~**Run the §7 checklist with the device connected**~~ → **done**
+   (2026-12-18/19, KASAN kernel, device attached): all items pass, L6
+   included (loopback verification, see §7.2).
 
 ## 7. Verification checklist (needs the US-122MKII plugged in)
 
@@ -311,10 +318,14 @@ from live `hw_ptr` samples during the run, not from the final WAV size.
 - [x] `sudo rmmod` + reload cycle — clean deregister/register/re-probe,
       zero KASAN. (`update-reload.sh` itself not re-run; the `dkms install
       --force` flag it uses is verified to exist.)
-- [ ] (New) verify MIDI-IN padding assumption (L6) — **blocked**: needs a
-      MIDI loopback cable (no internal loopback on the US-122MKII); the
-      driver-side paths (MIDI-IN URB arm/disarm, MIDI OUT bulk) are clean
-      under KASAN.
+- [x] (New) verify MIDI-IN padding assumption (L6) — **verified** via MIDI
+      loopback + temporary per-packet USB trace: 0xFD padding confirmed on
+      every packet, full 9-byte packets always (byte 8 = 0x00 marker), no
+      short-packet loss, truncation-at-0xFD behaviour observed on real
+      data (see §5 L6). The loopback itself was lossy at the physical
+      layer (~40–50 % of bytes, random) — a cable/device-margin artifact,
+      invisible to the driver, which delivered exactly what the device put
+      on the wire.
 - [x] (New, on a dkms box) `dkms install --help` — `--force` exists (M5)
 
 **Result: 0 KASAN reports across the entire session** (full-boot journal

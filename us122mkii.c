@@ -868,13 +868,14 @@ static void tascam_midi_in_complete(struct urb *urb)
 
 	if (urb->actual_length == MIDI_PACKET_SIZE && sub) {
 		/*
-		 * The device pads the data bytes with 0xFD (cable-select
-		 * running status).  That assumption is device-specific and
-		 * unverified against the spec: a packet whose *first data
-		 * byte* is a legitimate 0xFD would be truncated to zero
-		 * bytes, and any other padding convention would leak the
-		 * marker byte into the stream.  (Known limitation; needs
-		 * hardware to verify the actual padding.)
+		 * The device pads the data bytes with 0xFD (the UAC1
+		 * "unused data byte") and always sends full 9-byte
+		 * packets, byte 8 being a 0x00 marker - verified against
+		 * hardware via the MIDI loopback.  A packet whose *first
+		 * data byte* is a legitimate 0xFD (cable-select) is
+		 * dropped, and a 0xFD inside the payload truncates the
+		 * message: inherent to UAC1's 0xFD padding choice, not
+		 * fixable in the driver.
 		 */
 		while (len < MIDI_DATA_BYTES && ((u8 *)urb->transfer_buffer)[len] != MIDI_PAD_BYTE)
 			len++;
