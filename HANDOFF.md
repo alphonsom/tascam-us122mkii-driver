@@ -1,0 +1,323 @@
+# Handoff — TASCAM US-122MKII ALSA driver
+
+Working directory: `/home/gibsons/tascam-us122mkii-driver` (git repo, branch `main`)
+Single driver source: `us122mkii.c`. Tooling: `us122ctl` (bash TUI),
+`build_and_install.sh`, `dkms-install.sh`, `update-reload.sh`, `Makefile`, `dkms.conf`.
+
+## 1. State of play (2026-12-19)
+
+**All code work from the §5 review checklist is committed, and the §7 live
+verification passed on the real machine (device attached, KASAN kernel):
+0 KASAN reports and 0 oops across UAF stress, hot-unplug mid-stream,
+sleep/resume, MIDI matrix and rate switching. Only L6 (MIDI-IN 0xFD padding)
+remains open, and it needs a MIDI loopback cable.**
+
+All 5 commits are unpushed (`origin/main` is 5 behind).
+
+Live-test environment (differs from the §4 build notes):
+
+- Kernel `6.12.122-kasan-kasan` (KASAN on); `make` stays clean against it.
+- dkms **is** installed (the old note below is stale); DKMS auto-built the old
+  July-3 source at boot, so the pre-fix driver ran until we swapped it out.
+- The module in `/lib/modules/.../updates/dkms/` is the DKMS build; during
+  testing we `insmod` the tree's `.ko` (unsigned → loads with a taint, fine for
+  KASAN testing).
+- `modinfo`/`srcversion` are unusable for fingerprinting the loaded module on
+  this kernel (symbol not exported); fingerprint via the lowercase
+  `TASCAM: rate set to NNNNN Hz` log style instead.
+
+Commits (oldest → newest):
+
+| Commit | Content |
+|---|---|
+| `546486e` | UAF family fix (was the uncommitted #1 fix; see §2) |
+| `c4efa10` | Probe robustness: H1 (alloc NULL checks) + H2 (MIDI partial-failure cleanup) + M1 (set_interface/set_rate error handling, alt-0 restore) |
+| `65c0dcb` | **Critical:** trigger() atomicity fix + H3 (suspend/resume/reset_resume) + M2 (resubmit-failure teardown) + MIDI open/close mutex restructure + set_rate locking |
+| `a36197d` | M3 (READ_ONCE), M4 (/extra install path), L1–L9 nits |
+| `a063652` | Live-test fix: set `transfer_buffer_length` on the ISO URBs (kills the xhci mismatch WARN flood); HANDOFF.md added |
+
+- `make` is clean (zero warnings, zero checkpatch `--strict` findings) on
+  both `6.12.121+deb13-amd64` and the live `6.12.122-kasan-kasan`.
+- §7 live verification complete on 2026-12-18/19 (see §7.1/§7.2).
+- Nothing pushed; `origin/main` is 5 behind.
+
+## 2. What the #1 (UAF) fix did — design invariants (don't break)
+
+The bug was three interrelated defects: (a) ALSA frees the PCM DMA buffer in
+`do_hw_free()` *before* `ops->close()`, but the shared USB stream kept running →
+UAF; (b) the USB core unanchors URBs *before* the completion callback and never
+re-anchors on resubmit, so after the first round-trip the pump/capture URBs
+escaped their anchors and all `usb_kill_anchored_urbs()` calls were no-ops
+(incl. in `disconnect` → `usb_free_urb` on in-flight URBs on hot-unplug);
+(c) a concurrent arm could land inside the disarm→kill window of a release.
+
+Invariants in the current code:
+
+- `pump_armed` / `capture_armed` (bool, under `tascam->lock`) — per-direction URB
+  state; completion handlers gate on their own direction and **re-anchor the URB
+  under `tascam->lock` before resubmitting**; unanchor + disarm + rate-limited log
+  on resubmit failure (M2).
+- `.hw_free = pcm_hw_free`: under `stream_mutex`, clears the substream pointer +
+  `is_running`, disarms the direction, kills its anchor — *before* the core frees
+  the buffer.
+- `pcm_close`: if the stream must continue (other direction / MIDI hold) it
+  re-arms its own direction as a silent **ghost** (substream pointer NULL → never
+  touches the freed runtime); if nothing needs it, stops the stream.
+- `stream_mutex` is process-context only — completions never take it. **It is
+  never taken from `pcm_trigger()`** (see §3.1 — the ALSA core calls trigger()
+  with the substream spinlock held).
+- `tascam_disconnect`: sets `disconnected` + disarms first, kills are then true
+  barriers before URB free; mutex deliberately NOT held across
+  `snd_card_disconnect()` (its close handlers take it → self-deadlock otherwise).
+
+## 3. Verified kernel semantics (don't re-derive; 6.12 source)
+
+Source: `/usr/src/linux-source-6.12.tar.xz` (extract on demand, paths prefixed
+`linux-source-6.12/`); pruned extract already in `/tmp/opencode/linux-source-6.12/`.
+
+### 3.1 `ops->trigger()` runs with the substream spinlock held (CRITICAL)
+
+`snd_pcm_start_lock_irq()` → `snd_pcm_action_lock_irq()` → `guard(pcm_stream_lock_irq)`
+(sound/core/pcm.c). For classic (non-ASoC) drivers `pcm->nonatomic` is false, so
+that lock is a `spin_lock_irq`. Consequences (all now implemented):
+
+- `trigger(START/STOP/SUSPEND/RESUME)` must be fully atomic: no mutex, no
+  `usb_kill_anchored_urbs()` (may sleep), only `GFP_ATOMIC` submits.
+- The arm path is split: `__tascam_arm_direction()` (atomic core; on partial
+  submit failure it disarms the direction again — no kill — so the next arm
+  retries; already-submitted URBs die at their next giveback via the armed gate)
+  vs `__tascam_start_direction()` (process-context wrapper, caller holds
+  `stream_mutex`, additionally reaps the anchor on failure).
+- A URB submitted by a racing trigger-arm after a `stream_mutex` user's kill is
+  harmless: the completion gates on the armed flag and on the substream pointer,
+  both of which are cleared under `tascam->lock` before the buffer is freed.
+
+### 3.2 ALSA core system-suspend/resume behaviour for classic drivers
+
+- PM ordering is bottom-up suspend / top-down resume
+  (docs `driver-api/pm/devices.rst`).
+- The ALSA core **automatically** calls `snd_pcm_suspend_all()` via the PCM
+  device's pm ops (`pcm_dev_type` in sound/core/pcm.c ~593–613) *before* the
+  usb_driver `.suspend` runs; it only suspends RUNNING/DRAINING/XRUN substreams
+  (OPEN/SETUP → -EBUSY, skipped).
+- On resume the core does **nothing** — "material resumption is left to user
+  space or the driver's resume callback". `snd_pcm_pre_resume()` returns -ENOSYS
+  unless `SNDRV_PCM_INFO_RESUME` is advertised (uapi/sound/asound.h, 0x00040000),
+  which is why `pcm_open` now sets it and `trigger(RESUME)` is handled like START.
+- `do_resume()` requires `suspended_state == RUNNING` (or DRAINING playback)
+  before calling `trigger(RESUME)`.
+- Implementation in this driver: `trigger(SUSPEND)` = atomic flag clear only
+  (URBs die via HCD unlink; completions gate on the armed flags); `.suspend` =
+  mutex + idempotent disarm + kill all anchors (covers a MIDI-only-held stream);
+  `.resume` = clear stale flags (URBs submitted during the power transition were
+  unlinked with -ESHUTDOWN and never resubmitted), re-arm if
+  `midi_hold > 0 || playback_is_running || capture_is_running` (a racing
+  user-space START sets those), re-submit `midi_in_urb` if `midi_input != NULL`;
+  `.reset_resume` = restore alt 1 + rate first (the reset drops the altsetting).
+
+### 3.3 USB core
+
+- `usb_kill_urb()` waits for `urb->use_count == 0`, decremented in
+  `__usb_hcd_giveback_urb()` **after** `urb->complete()` returns → on return all
+  completions have finished. Resubmits during a kill fail with `-EPERM`
+  (`drivers/usb/core/urb.c` ~699, `hcd.c` ~1622).
+- Giveback calls `usb_unanchor_urb()` (sets `urb->anchor = NULL`) **before** the
+  completion; `usb_submit_urb()` does **not** re-anchor → drivers re-anchor
+  explicitly (this driver does, under `tascam->lock`).
+- `usb_unanchor_urb()` is double-unanchor-safe (re-checks under the anchor lock).
+- `usb_kill_anchored_urbs()` loops until the anchor is surely empty — a true
+  barrier given the re-anchor invariant.
+
+### 3.4 ALSA core (PCM / rawmidi / card)
+
+- `snd_pcm_release_substream()` (sound/core/pcm_native.c ~2762):
+  `snd_pcm_drop()` → `do_hw_free()` (→ `snd_pcm_lib_free_pages()`, frees the DMA
+  buffer) → `ops->close()` → `snd_pcm_detach_substream()` (frees the runtime).
+  `hw_opened` is set in `ops->open`, so `ops->close` always runs for an opened
+  substream; `do_hw_free` runs iff state != OPEN (i.e. hw_params happened).
+- `pcm->open_mutex` serializes `snd_pcm_open_file()` vs `snd_pcm_release()` → no
+  open/release race on the same direction.
+- open/close/hw_params/hw_free/prepare run **without** the substream spinlock
+  (mutex use there is fine); `snd_pcm_period_elapsed()` takes it — completions
+  call it after releasing `tascam->lock`, no deadlock.
+- rawmidi core (sound/core/rawmidi.c ~1579): `snd_rawmidi_kernel_write1()` calls
+  `trigger(up=1)` after every write with pending data → the "stop URB chain when
+  the ring buffer is empty" pattern in `tascam_midi_out_complete()` is **not** a
+  bug on 6.12. Don't "fix" it.
+- `snd_rawmidi_new()`'s own error path frees with `snd_rawmidi_free()`;
+  `snd_device_free(card, dev)` is the list-aware wrapper. `snd_card_free()` →
+  `snd_card_do_free()` → `snd_device_free_all()` releases every registered
+  device, so probe cleanup must not double-free a rawmidi the create function
+  already removed (it sets `tascam->rmidi = NULL` and frees only non-NULL
+  URBs/buffers).
+- **modpost license check (6.12, `include/linux/license.h`,
+  `license_is_gpl_compatible()`)**: only the exact strings `"GPL"`, `"GPL v2"`,
+  `"GPL and additional rights"`, `"Dual BSD/GPL"`, `"Dual MIT/GPL"`,
+  `"Dual MPL/GPL"` count as GPL-compatible. The SPDX form `"GPL-2.0-only"` is
+  **rejected** → build fails on every GPL-only symbol. So `MODULE_LICENSE("GPL")`
+  stays (documented in the source); the SPDX header line is the version pin.
+  (L2 as originally written is not implementable on 6.12.)
+
+## 4. How to build / what's installed here
+
+- `make` (KVER defaults to `uname -r`; originally built against
+  `6.12.121+deb13-amd64`, now against `6.12.122-kasan-kasan` — both clean).
+- `dkms` **is** installed; DKMS auto-builds the source at boot (see §1).
+- Device (`0644:8021`) connected at `3-1.3.1` (bound interface
+  `3-1.3.1:1.1`); EPs: 0x81 IN / 0x02 OUT iso (wMaxPacketSize 78, bInterval 1),
+  0x83 IN / 0x04 OUT bulk MIDI.
+- `pw-metadata`, `wpctl`, `amidi` installed; PipeWire drop-in
+  `~/.config/pipewire/pipewire.conf.d/99-us122mkii.conf` currently pins
+  **96000 Hz / 1024 quantum** (set by us122ctl).
+- checkpatch available at `/tmp/opencode/linux-source-6.12/scripts/checkpatch.pl`
+  (extract from the tarball if /tmp was cleared).
+
+## 5. Review checklist — final status
+
+### High — all done
+
+- ~~**H1.** probe: no NULL checks on URB/buffer allocations~~ → **done** (`c4efa10`):
+  every alloc checked, `goto cleanup` with `-ENOMEM`; cleanup frees partial
+  URBs/buffers then `snd_card_free()`.
+- ~~**H2.** `tascam_create_midi()` partial failure leaves broken-but-registered
+  MIDI device~~ → **done** (`c4efa10`): per-alloc checks; on failure
+  `snd_device_free(card, rmidi)` + free URBs/buffers + `tascam->rmidi = NULL`;
+  probe continues without a MIDI port.
+- ~~**H3.** No `.suspend` / `.resume`~~ → **done** (`65c0dcb`): see §3.2. Note the
+  design differs from the original suggestion: ALSA auto-suspends running
+  substreams before our `.suspend`, and resume is user-space-driven (RESUME
+  ioctl, now advertised + handled); `.resume` only restores what no trigger
+  will (MIDI-held stream, MIDI-IN URB chain).
+
+### Medium
+
+- ~~**M1.** Probe ignores `usb_set_interface()` / `tascam_set_rate()` errors~~ →
+  **done** (`c4efa10`): log + abort; restore alt 0 if the interface was changed.
+- ~~**M2.** Silent URB-chain death on resubmit failure~~ → **done** (`65c0dcb`):
+  pump/capture completions now disarm the direction under `tascam->lock` +
+  `dev_err_ratelimited` on resubmit failure (next START retries cleanly);
+  MIDI-IN resubmit failure logged too.
+- ~~**M3.** `pcm_pointer()` torn 64-bit reads~~ → **done** (`a36197d`):
+  `READ_ONCE()`.
+- ~~**M4.** Inconsistent install locations~~ → **done** (`a36197d`): `dkms.conf`
+  now `DEST_MODULE_LOCATION[0]="/extra"`, matching `build_and_install.sh`.
+- ~~**M5. `update-reload.sh`: `dkms install --force`**~~ → **done/verified**:
+  `dkms install --help` on this box confirms `--force` exists.
+
+### Low / nits — done except the documented remainders
+
+- **L1** printks → `dev_*` → **done** (across `65c0dcb` + `a36197d`).
+- **L2** `MODULE_LICENSE("GPL-2.0-only")` → **not implementable**: 6.12 modpost
+  rejects the SPDX string (see §3.4). Kept `"GPL"` + explanatory comment in
+  source.
+- **L3** `strcpy`/`sprintf` → `strscpy`/`scnprintf` → **done** (`a36197d`).
+- **L4** unused `PACKET_SIZE_BASE` deleted → **done** (`a36197d`).
+- **L5** misleading `SNDRV_RAWMIDI_INFO_DUPLEX` removed → **done** (`a36197d`).
+- **L6** MIDI-IN 0xFD padding assumption → **documented** (`a36197d`): code
+  comment in `tascam_midi_in_complete()` flags it as device-specific/unverified
+  (first-byte 0xFD packet would be dropped; other padding would leak the
+  marker byte). Needs hardware to verify actual padding.
+- **L7** us122ctl → **partially done** (`a36197d`): `[D]` label now says
+  "set default" (was "toggle default" but only ever set). Remaining, left as-is:
+  `write_conf()` pins `default.clock.rate/allowed-rates/quantum` **globally**
+  (affects every PipeWire device, by design of the tool); the `sed` parsing of
+  `pw-metadata` output works with the installed version but is not a stable
+  API; `wpctl set-default` errors are swallowed. Change only with the device
+  available to retest.
+- **L8** README blacklist note for non-existent `snd_usb_us122l` → **done**
+  (`a36197d`): section removed, replaced with the accurate statement that
+  mainline has no USB driver for TASCAM devices.
+- **L9** `opencode.json` (LAN IP) → **done** (`a36197d`): in `.gitignore`.
+
+## 6. Suggested order — status
+
+1. ~~Commit the #1 fix~~ → `546486e`
+2. ~~H1 + H2 (+ M1)~~ → `c4efa10`
+3. ~~H3 (+ trigger-atomicity fix, M2)~~ → `65c0dcb`
+4. ~~M3–M5, L-nits~~ → `a36197d` (M5: documented, untestable here)
+5. ~~**Run the §7 checklist with the device connected**~~ → **done** (2026-12-18/19,
+   KASAN kernel, device attached): all items pass except L6, which needs a
+   MIDI loopback cable (see §7.2).
+
+## 7. Verification checklist (needs the US-122MKII plugged in)
+
+### 7.1 Findings from live testing (2026-12-18)
+
+**xhci "URB req 0 and actual N transfer length mismatch" flood — root cause
+found, fix in `us122mkii.c` probe (pending commit).**
+Whenever the ISO URBs delivered data, xhci flooded the ring buffer (~300–500
+lines/s, journal rotated in ~5 s). Root cause: `transfer_buffer_length` was
+never set on the ISO URBs (stayed 0). 6.12 `xhci_td_cleanup()`
+(`drivers/usb/host/xhci-ring.c:834–855`) checks `urb->actual_length >
+urb->transfer_buffer_length` **per TD (per slot)**, warns, then zeroes the
+cumulative length. The observed actuals (36 B @48k, 72 B @96k = 6/12 S24
+frames per 125 µs slot) are exactly the device's full-rate per-slot payload —
+the wire format was correct, only the URB field was missing. Fix: set
+`transfer_buffer_length = ISO_PACKETS_PER_URB * MAX_PACKET_SIZE` (624) on the
+pump + capture URBs in probe. Verified: zero WARNs after the fix; usbcore
+never overwrites the field (`validate_urb` uses it only for control URBs);
+no DMA impact (`URB_NO_TRANSFER_DMA_MAP` + coherent DMA); per-slot
+`iso_frame_desc[].actual_length` (which capture uses) is unaffected by the
+URB-level zeroing. Note: the WARN spam did **not** starve the URB chain
+(measured completion cadence 1 ms, status 0) — but it obliterated the
+journal, so the fix is still required.
+
+**speaker-test "Time per period" is mislabeled — not a driver bug.**
+In speaker-test 1.2.14 each "Time per period" line covers
+`rate*3/period_size` = **12 periods per channel**, both channels sequential
+(`write_loop(handle, channel, (rate*3)/period_size, frames)` inside the
+channel loop). With 48k / period 12000 / buffer 48000 a **healthy** stream
+prints **5.0 s** for the first line (24 periods − 1 s initial empty-buffer
+headroom) and **6.0 s** per line thereafter; a SIGTERM-truncated final line
+is shorter. A 6.0 s line is normal, *not* "1/20 speed". To measure the real
+rate, sample `/proc/asound/cardN/pcmXp/sub0/status` (`hw_ptr`/`appl_ptr`)
+while the stream runs — a healthy 48k stream advances both by 48000 frames/s
+(verified on this device: both at 48000/s while speaker-test "slogged" along).
+
+**Capture WAV size under `timeout`** — *hypothesis to confirm*: SIGTERM kills
+arecord and discards whatever was still unread in the PCM buffer (up to one
+buffer of frames), so `size < rate × N` is expected. Measure delivery rate
+from live `hw_ptr` samples during the run, not from the final WAV size.
+
+### 7.2 Checklist
+
+- [x] `make && sudo insmod snd-usb-us122mkii.ko`; `aplay -l`, `arecord -l`,
+      `amidi -l` — card 1 US122MKII (pcm0p/pcm0c) + `midiC1D0` → `hw:1,0`.
+- [x] `speaker-test -D hw:CARD=US122MKII -c 2 -r 48000 -F S32_LE -t sine` —
+      healthy per §7.1 (5.0/6.0 s lines; `hw_ptr`/`appl_ptr` at 48000/s;
+      zero KASAN reports in the full-boot journal).
+- [x] **Original UAF trigger** — 20× open→hw_params→START→play→STOP→close
+      cycles of playback against a live 20 s capture (KASAN kernel): capture
+      ran at full rate (19.875 s of audio), zero errors, zero KASAN.
+- [x] Close one PCM direction while the other is streaming (both orders) —
+      surviving stream stayed RUNNING with advancing pointers and completed
+      its full duration in both orders; zero KASAN.
+- [x] MIDI: `amidi -p hw:1,0 -d` while (a) nothing else open, (b) playback
+      open, (c) both open; PCMs closed while MIDI held, MIDI closed last —
+      all clean, zero KASAN. MIDI OUT (`--send-hex`) also exercised.
+- [x] Rapid open/close loop — 50× 0.15 s playback cycles, 0 failures, no
+      stuck state (followed by hw_params at all four rates).
+- [x] Hot-unplug mid-stream — deauthorize during live capture: `USB
+      disconnect` + in-flight resubmit rejected with -ENODEV (the expected M2
+      path), clean re-enumeration/re-probe, fresh streams work after; zero
+      KASAN. (Also verified idle deauth/reauth.)
+- [x] **System sleep/resume mid-stream** — both directions RUNNING across
+      `systemctl suspend`: resume re-applied the rate (reset drops the
+      altsetting), alsa-lib RESUME ioctls re-armed the URBs via
+      `trigger(RESUME)`, both substreams back to RUNNING, capture accounted
+      for the sleep gap; zero KASAN.
+- [x] Rate switch 44100/48000/88200/96000 — all four accepted (rate-set log)
+      and capture delivery verified at each rate via live `hw_ptr` deltas.
+- [x] `sudo rmmod` + reload cycle — clean deregister/register/re-probe,
+      zero KASAN. (`update-reload.sh` itself not re-run; the `dkms install
+      --force` flag it uses is verified to exist.)
+- [ ] (New) verify MIDI-IN padding assumption (L6) — **blocked**: needs a
+      MIDI loopback cable (no internal loopback on the US-122MKII); the
+      driver-side paths (MIDI-IN URB arm/disarm, MIDI OUT bulk) are clean
+      under KASAN.
+- [x] (New, on a dkms box) `dkms install --help` — `--force` exists (M5)
+
+**Result: 0 KASAN reports across the entire session** (full-boot journal
+checked plus every dmesg sweep); the only non-rate driver messages in ~2 h of
+abuse testing were the two expected `-EPERM` close-race resubmit failures
+(documented in §2/§5 M2).

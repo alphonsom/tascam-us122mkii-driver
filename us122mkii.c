@@ -1143,6 +1143,19 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 		tascam->pump_urbs[i]->interval = 1;
 		tascam->pump_urbs[i]->complete = playback_complete;
 		tascam->pump_urbs[i]->number_of_packets = ISO_PACKETS_PER_URB;
+		/*
+		 * xhci warns "URB req 0 and actual N transfer length
+		 * mismatch" on every isoc slot whose cumulative actual
+		 * length exceeds urb->transfer_buffer_length (which would
+		 * be 0), then zeroes it.  With full-rate device data this
+		 * floods the kernel log (hundreds of lines/s, rotating the
+		 * dmesg ring buffer in seconds).  The field is the URB data
+		 * buffer length; the largest possible payload silences it.
+		 * usbcore only consults the field for control URBs, and the
+		 * per-slot iso_frame_desc[] lengths (used by the capture
+		 * completion) are unaffected by xhci's URB-level reset.
+		 */
+		tascam->pump_urbs[i]->transfer_buffer_length = alloc_size;
 
 		for (j = 0; j < ISO_PACKETS_PER_URB; j++) {
 			tascam->pump_urbs[i]->iso_frame_desc[j].offset = j * MAX_PACKET_SIZE;
@@ -1167,6 +1180,8 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 		tascam->capture_urbs[i]->interval = 1;
 		tascam->capture_urbs[i]->complete = capture_complete;
 		tascam->capture_urbs[i]->number_of_packets = ISO_PACKETS_PER_URB;
+		/* See the note on the pump URBs above. */
+		tascam->capture_urbs[i]->transfer_buffer_length = alloc_size;
 
 		for (j = 0; j < ISO_PACKETS_PER_URB; j++) {
 			tascam->capture_urbs[i]->iso_frame_desc[j].offset = j * MAX_PACKET_SIZE;
