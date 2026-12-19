@@ -38,10 +38,10 @@ Kernels / DKMS state:
 
 - §7 ran on `6.12.122-kasan-kasan` (KASAN on). The machine later rebooted
   into stock `6.12.122+deb13-amd64` (GRUB default).
-- DKMS has the driver installed for **both** kernels. The stock build is
-  current (fixed source, `--force`-rebuilt 2026-12-19); the **KASAN build is
-  stale** (predates the xhci fix) — rebuild it with the same one-liner and
-  `-k 6.12.122-kasan-kasan` before booting KASAN again.
+- DKMS has the fixed driver installed for **both** kernels (stock
+  `6.12.122+deb13-amd64` and `6.12.122-kasan-kasan`), `--force`-rebuilt from
+  the fixed source on 2026-12-19. Every boot path auto-loads the fixed
+  module.
 - `modinfo`/`srcversion` are unusable for fingerprinting the loaded module on
   either kernel (not exposed in /sys, no srcversion section in the .ko);
   fingerprint via the lowercase `TASCAM: rate set to NNNNN Hz` log style, or
