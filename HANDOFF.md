@@ -6,28 +6,17 @@ Single driver source: `us122mkii.c`. Tooling: `us122ctl` (bash TUI),
 
 ## 1. State of play (2026-12-19)
 
-**All code work from the §5 review checklist is committed, and the §7 live
-verification passed on the real machine (device attached, KASAN kernel):
-0 KASAN reports and 0 oops across UAF stress, hot-unplug mid-stream,
-sleep/resume, MIDI matrix and rate switching. L6 (MIDI-IN 0xFD padding) was
-the last open item and is now verified on hardware via the MIDI loopback
-(see §5 L6 / §7.2) — the checklist is fully closed.**
+**All code work from the §5 review checklist is committed and pushed
+(`origin/main` up to date), and the §7 live verification passed on the real
+machine (device attached, KASAN kernel): 0 KASAN reports and 0 oops across
+UAF stress, hot-unplug mid-stream, sleep/resume, MIDI matrix and rate
+switching. L6 (MIDI-IN 0xFD padding) was the last open item and is now
+verified on hardware via the MIDI loopback (see §5 L6 / §7.2) — the
+checklist is fully closed. The xhci WARN-flood fix is in, and the fixed
+source is what DKMS now builds for every boot (see §7.3 for the
+stock-kernel run after the 2026-12-19 reboot).**
 
-All 5 commits are unpushed (`origin/main` is 5 behind).
-
-Live-test environment (differs from the §4 build notes):
-
-- Kernel `6.12.122-kasan-kasan` (KASAN on); `make` stays clean against it.
-- dkms **is** installed (the old note below is stale); DKMS auto-built the old
-  July-3 source at boot, so the pre-fix driver ran until we swapped it out.
-- The module in `/lib/modules/.../updates/dkms/` is the DKMS build; during
-  testing we `insmod` the tree's `.ko` (unsigned → loads with a taint, fine for
-  KASAN testing).
-- `modinfo`/`srcversion` are unusable for fingerprinting the loaded module on
-  this kernel (symbol not exported); fingerprint via the lowercase
-  `TASCAM: rate set to NNNNN Hz` log style instead.
-
-Commits (oldest → newest):
+Commits (oldest → newest, all pushed to `origin/main`):
 
 | Commit | Content |
 |---|---|
@@ -35,12 +24,29 @@ Commits (oldest → newest):
 | `c4efa10` | Probe robustness: H1 (alloc NULL checks) + H2 (MIDI partial-failure cleanup) + M1 (set_interface/set_rate error handling, alt-0 restore) |
 | `65c0dcb` | **Critical:** trigger() atomicity fix + H3 (suspend/resume/reset_resume) + M2 (resubmit-failure teardown) + MIDI open/close mutex restructure + set_rate locking |
 | `a36197d` | M3 (READ_ONCE), M4 (/extra install path), L1–L9 nits |
-| `a063652` | Live-test fix: set `transfer_buffer_length` on the ISO URBs (kills the xhci mismatch WARN flood); HANDOFF.md added |
+| `f5e4c50` | Live-test fix: set `transfer_buffer_length` on the ISO URBs (kills the xhci mismatch WARN flood); HANDOFF.md added |
+| `4532066` | L6: verified MIDI-IN padding on hardware; code comment updated to "verified" |
 
 - `make` is clean (zero warnings, zero checkpatch `--strict` findings) on
-  both `6.12.121+deb13-amd64` and the live `6.12.122-kasan-kasan`.
-- §7 live verification complete on 2026-12-18/19 (see §7.1/§7.2).
-- Nothing pushed; `origin/main` is 5 behind.
+  `6.12.121+deb13-amd64`, `6.12.122-kasan-kasan` and stock
+  `6.12.122+deb13-amd64`.
+- §7 live verification complete on 2026-12-18/19 (see §7.1/§7.2);
+  stock-kernel smoke test 2026-12-19 (see §7.3).
+- All pushed; `origin/main` is up to date.
+
+Kernels / DKMS state:
+
+- §7 ran on `6.12.122-kasan-kasan` (KASAN on). The machine later rebooted
+  into stock `6.12.122+deb13-amd64` (GRUB default).
+- DKMS has the driver installed for **both** kernels. The stock build is
+  current (fixed source, `--force`-rebuilt 2026-12-19); the **KASAN build is
+  stale** (predates the xhci fix) — rebuild it with the same one-liner and
+  `-k 6.12.122-kasan-kasan` before booting KASAN again.
+- `modinfo`/`srcversion` are unusable for fingerprinting the loaded module on
+  either kernel (not exposed in /sys, no srcversion section in the .ko);
+  fingerprint via the lowercase `TASCAM: rate set to NNNNN Hz` log style, or
+  behaviourally: the pre-xhci-fix build floods xhci "transfer length
+  mismatch" WARNs while streaming, the fixed build is silent.
 
 ## 2. What the #1 (UAF) fix did — design invariants (don't break)
 
@@ -161,12 +167,15 @@ that lock is a `spin_lock_irq`. Consequences (all now implemented):
 
 ## 4. How to build / what's installed here
 
-- `make` (KVER defaults to `uname -r`; originally built against
-  `6.12.121+deb13-amd64`, now against `6.12.122-kasan-kasan` — both clean).
-- `dkms` **is** installed; DKMS auto-builds the source at boot (see §1).
-- Device (`0644:8021`) connected at `3-1.3.1` (bound interface
-  `3-1.3.1:1.1`); EPs: 0x81 IN / 0x02 OUT iso (wMaxPacketSize 78, bInterval 1),
-  0x83 IN / 0x04 OUT bulk MIDI.
+- `make` (KVER defaults to `uname -r`; clean against `6.12.121+deb13-amd64`,
+  `6.12.122-kasan-kasan` and stock `6.12.122+deb13-amd64` — the tree `.ko`
+  is currently the stock build).
+- `dkms` **is** installed; DKMS auto-builds the source at boot for each
+  installed kernel (see §1 / §7.3).
+- Device (`0644:8021`) currently at `1-2` (bound interface `1-2:1.1`); dock
+  port `3-1.3.1` also works (both seen across reboots). EPs: 0x81 IN /
+  0x02 OUT iso (wMaxPacketSize 78, bInterval 1), 0x83 IN / 0x04 OUT bulk
+  MIDI.
 - `pw-metadata`, `wpctl`, `amidi` installed; PipeWire drop-in
   `~/.config/pipewire/pipewire.conf.d/99-us122mkii.conf` currently pins
   **96000 Hz / 1024 quantum** (set by us122ctl).
@@ -203,7 +212,9 @@ that lock is a `spin_lock_irq`. Consequences (all now implemented):
 - ~~**M4.** Inconsistent install locations~~ → **done** (`a36197d`): `dkms.conf`
   now `DEST_MODULE_LOCATION[0]="/extra"`, matching `build_and_install.sh`.
 - ~~**M5. `update-reload.sh`: `dkms install --force`**~~ → **done/verified**:
-  `dkms install --help` on this box confirms `--force` exists.
+  `dkms install --help` on this box confirms `--force` exists, and the
+  skip-without-`--force` behaviour was observed live 2026-12-19 (dkms exits 0
+  with "already built/installed, skip" on stale state — §7.3).
 
 ### Low / nits — done except the documented remainders
 
@@ -251,7 +262,7 @@ that lock is a `spin_lock_irq`. Consequences (all now implemented):
 ### 7.1 Findings from live testing (2026-12-18)
 
 **xhci "URB req 0 and actual N transfer length mismatch" flood — root cause
-found, fix in `us122mkii.c` probe (pending commit).**
+found, fix in `us122mkii.c` probe (committed in `f5e4c50`, pushed).**
 Whenever the ISO URBs delivered data, xhci flooded the ring buffer (~300–500
 lines/s, journal rotated in ~5 s). Root cause: `transfer_buffer_length` was
 never set on the ISO URBs (stayed 0). 6.12 `xhci_td_cleanup()`
@@ -281,10 +292,12 @@ rate, sample `/proc/asound/cardN/pcmXp/sub0/status` (`hw_ptr`/`appl_ptr`)
 while the stream runs — a healthy 48k stream advances both by 48000 frames/s
 (verified on this device: both at 48000/s while speaker-test "slogged" along).
 
-**Capture WAV size under `timeout`** — *hypothesis to confirm*: SIGTERM kills
-arecord and discards whatever was still unread in the PCM buffer (up to one
-buffer of frames), so `size < rate × N` is expected. Measure delivery rate
-from live `hw_ptr` samples during the run, not from the final WAV size.
+**Capture WAV size under `timeout`** — *confirmed*: SIGTERM kills arecord and
+discards whatever was still unread in the PCM buffer (up to one buffer of
+frames), so `size < rate × N` is expected. Measure delivery rate from live
+`hw_ptr` samples during the run, not from the final WAV size (a clean
+`arecord -d N` run with no timeout delivers exactly `rate × N` frames —
+verified 2026-12-19, §7.3).
 
 ### 7.2 Checklist
 
@@ -326,9 +339,41 @@ from live `hw_ptr` samples during the run, not from the final WAV size.
       layer (~40–50 % of bytes, random) — a cable/device-margin artifact,
       invisible to the driver, which delivered exactly what the device put
       on the wire.
-- [x] (New, on a dkms box) `dkms install --help` — `--force` exists (M5)
+- [x] (New, on a dkms box) `dkms install --help` — `--force` exists (M5);
+      skip-without-`--force` observed live 2026-12-19 (§7.3)
 
 **Result: 0 KASAN reports across the entire session** (full-boot journal
 checked plus every dmesg sweep); the only non-rate driver messages in ~2 h of
 abuse testing were the two expected `-EPERM` close-race resubmit failures
 (documented in §2/§5 M2).
+
+### 7.3 Post-reboot stock-kernel run (2026-12-19)
+
+The machine rebooted into **stock** `6.12.122+deb13-amd64` (GRUB default),
+not the KASAN kernel. Getting the fixed driver running there:
+
+- The stock kernel initially had no headers, no DKMS build and no alias DB
+  entry, so udev never auto-loaded the module after the reboot (the device
+  itself enumerated fine — "no lights" on the unit was a red herring; it
+  had full USB power).
+- After `apt install linux-headers-6.12.122+deb13-amd64`, the kernel
+  package's DKMS hook auto-built — from the **stale** pre-xhci-fix source in
+  `/usr/src/snd-usb-us122mkii-1.0/`.
+- **dkms silently skips**: `dkms build`/`dkms install` exit 0 with "already
+  built/installed, skip" whenever their state says so, even if the source
+  changed (a half-finished `dkms remove` had left the state inconsistent).
+  This is exactly why `update-reload.sh` uses `--force` (M5). Note: this
+  dkms 3.2.2 only accepts the short `-k` flag — `--kernel` is an error.
+- Fixed source synced to `/usr/src/snd-usb-us122mkii-1.0/`, then
+  `dkms build -m snd-usb-us122mkii -v 1.0 -k 6.12.122+deb13-amd64 --force`
+  + `dkms install … --force` → fresh `.ko` in
+  `/lib/modules/…/updates/dkms/`, alias DB repopulated → the module now
+  auto-loads on future boots.
+- Smoke test on stock: 2 s aplay + 2 s arecord @48k stereo S32_LE (the
+  device exposes only S32_LE — it's a 24-bit ADC/DAC) — full delivery
+  (exactly 96000 capture frames), zero WARN/xhci lines in dmesg (the
+  pre-fix build floods WARNs in this exact scenario), capture content is
+  preamp noise floor only (peak ≈ −46 dBFS), no oops/BUG.
+- `make` in the tree is clean against the stock headers; PipeWire
+  re-selected the TASCAM pro nodes as default sink/source on card
+  appearance.
