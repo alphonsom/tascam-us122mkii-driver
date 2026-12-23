@@ -126,21 +126,33 @@ struct tascam_us122mkii {
 	bool midi_out_active;
 };
 
+/*
+ * Process context only: takes stream_mutex so two concurrent hw_params
+ * calls cannot interleave their SET_CUR transfers.  The payload is a heap
+ * buffer because USB transfers must not use the stack.
+ */
 static int tascam_set_rate(struct tascam_us122mkii *tascam, unsigned int rate)
 {
-	int err;
-	u8 payload[3];
+	int err = 0;
+	u8 *payload;
+
+	payload = kzalloc(3, GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
+
+	mutex_lock(&tascam->stream_mutex);
 
 	spin_lock_irq(&tascam->lock);
 	if (tascam->usb_stream_running) {
-		if (tascam->current_rate == rate) {
-			spin_unlock_irq(&tascam->lock);
-			return 0;
-		}
+		bool same = tascam->current_rate == rate;
+
 		spin_unlock_irq(&tascam->lock);
+		if (same)
+			goto out;
 		dev_warn(&tascam->dev->dev,
 			 "TASCAM: rate change to %u Hz while running, ignored\n", rate);
-		return -EBUSY;
+		err = -EBUSY;
+		goto out;
 	}
 	spin_unlock_irq(&tascam->lock);
 
@@ -158,17 +170,17 @@ static int tascam_set_rate(struct tascam_us122mkii *tascam, unsigned int rate)
 			payload[0] = 0x00; payload[1] = 0x77; payload[2] = 0x01;
 			break;
 		default:
-			return -EINVAL;
+			err = -EINVAL;
+			goto out;
 	}
 
 	err = usb_control_msg(tascam->dev, usb_sndctrlpipe(tascam->dev, 0),
 						  UAC_SET_CUR, RT_H2D_CLASS_EP, UAC_SAMPLING_FREQ_CONTROL,
 						  EP_CAPTURE, payload, 3, 1000);
-
 	if (err < 0) {
 		dev_err(&tascam->dev->dev, "TASCAM: failed to set rate %u Hz (%d)\n",
 			rate, err);
-		return err;
+		goto out;
 	}
 
 	dev_info(&tascam->dev->dev, "TASCAM: rate set to %u Hz\n", rate);
@@ -176,7 +188,12 @@ static int tascam_set_rate(struct tascam_us122mkii *tascam, unsigned int rate)
 	tascam->current_rate = rate;
 	tascam->accum = 0;
 	spin_unlock_irq(&tascam->lock);
-	return 0;
+	err = 0;
+
+out:
+	mutex_unlock(&tascam->stream_mutex);
+	kfree(payload);
+	return err;
 }
 
 static void playback_complete(struct urb *urb)
@@ -331,8 +348,8 @@ static void capture_complete(struct urb *urb)
 
 			int frames1 = bytes_to_frames(runtime, chunk);
 			for (f = 0; f < frames1; f++) {
-				dst[0] = (src[2] << 24) | (src[1] << 16) | (src[0] << 8);
-				dst[1] = (src[5] << 24) | (src[4] << 16) | (src[3] << 8);
+				dst[0] = ((u32)src[2] << 24) | ((u32)src[1] << 16) | ((u32)src[0] << 8);
+				dst[1] = ((u32)src[5] << 24) | ((u32)src[4] << 16) | ((u32)src[3] << 8);
 				src += BYTES_PER_FRAME; dst += 2;
 			}
 
@@ -340,8 +357,8 @@ static void capture_complete(struct urb *urb)
 				dst = (u32 *)runtime->dma_area;
 				int frames2 = frames - frames1;
 				for (f = 0; f < frames2; f++) {
-					dst[0] = (src[2] << 24) | (src[1] << 16) | (src[0] << 8);
-					dst[1] = (src[5] << 24) | (src[4] << 16) | (src[3] << 8);
+					dst[0] = ((u32)src[2] << 24) | ((u32)src[1] << 16) | ((u32)src[0] << 8);
+					dst[1] = ((u32)src[5] << 24) | ((u32)src[4] << 16) | ((u32)src[3] << 8);
 					src += BYTES_PER_FRAME; dst += 2;
 				}
 			}
@@ -596,14 +613,19 @@ static int pcm_close(struct snd_pcm_substream *substream)
 	bool running, kill;
 
 	/*
-	 * hw_free() (which the core ran just before this callback) already
-	 * cleared the substream pointer and stopped this direction's URBs
-	 * while the buffer was still valid; this callback only decides the
-	 * fate of the stream as a whole.
+	 * hw_free() (which the core runs before this callback, but only if
+	 * hw_params was done) already stopped this direction's URBs while
+	 * the buffer was still valid.  Clear the substream pointer here too:
+	 * for a substream that was opened but never configured hw_free()
+	 * does not run, and a stale pointer would keep the stream alive.
 	 */
 	mutex_lock(&tascam->stream_mutex);
 
 	spin_lock_irq(&tascam->lock);
+	if (capture)
+		tascam->capture_substream = NULL;
+	else
+		tascam->playback_substream = NULL;
 	running = tascam->usb_stream_running;
 	kill = __stream_should_stop_locked(tascam);
 	spin_unlock_irq(&tascam->lock);
@@ -859,14 +881,31 @@ static void tascam_midi_in_complete(struct urb *urb)
 	unsigned long flags;
 	int len = 0, err;
 
-	if (urb->status)
+	switch (urb->status) {
+	case 0:
+		break;
+	case -ENOENT:
+	case -ECONNRESET:
+	case -ESHUTDOWN:
+		/* Killed or unplugged: the chain ends here by design. */
 		return;
+	default:
+		/*
+		 * Transient bulk error: drop this packet but keep the chain
+		 * alive.  Returning here would silently end MIDI input until
+		 * the port is closed and reopened.
+		 */
+		dev_err_ratelimited(&tascam->dev->dev,
+				    "TASCAM: MIDI IN transfer error (%d)\n",
+				    urb->status);
+		break;
+	}
 
 	spin_lock_irqsave(&tascam->midi_lock, flags);
 	sub = tascam->midi_input;
 	spin_unlock_irqrestore(&tascam->midi_lock, flags);
 
-	if (urb->actual_length == MIDI_PACKET_SIZE && sub) {
+	if (!urb->status && urb->actual_length == MIDI_PACKET_SIZE && sub) {
 		/*
 		 * The device pads the data bytes with 0xFD (the UAC1
 		 * "unused data byte") and always sends full 9-byte
@@ -969,8 +1008,19 @@ static int tascam_midi_close(struct snd_rawmidi_substream *substream)
 
 	/* See tascam_midi_open(): stream_mutex held across the whole op. */
 	mutex_lock(&tascam->stream_mutex);
-	if (substream->stream == SNDRV_RAWMIDI_STREAM_INPUT)
+	if (substream->stream == SNDRV_RAWMIDI_STREAM_INPUT) {
 		usb_kill_urb(tascam->midi_in_urb);
+	} else {
+		/*
+		 * Output: the completion stops once midi_output is cleared
+		 * (trigger(0) ran before close), but an OUT URB may still be
+		 * in flight.  Kill it so a reopen cannot find it busy.
+		 */
+		spin_lock_irq(&tascam->midi_lock);
+		tascam->midi_output = NULL;
+		spin_unlock_irq(&tascam->midi_lock);
+		usb_kill_urb(tascam->midi_out_urb);
+	}
 	spin_lock_irq(&tascam->lock);
 	if (tascam->midi_hold > 0)
 		tascam->midi_hold--;
@@ -1080,6 +1130,7 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 	struct snd_card *card;
 	struct tascam_us122mkii *tascam;
 	int err, i, j, alloc_size;
+	bool alt_set = false;
 
 	if (intf->cur_altsetting->desc.bInterfaceNumber != 1) return -ENODEV;
 
@@ -1115,12 +1166,11 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 			err);
 		goto cleanup;
 	}
+	alt_set = true;
 
 	err = tascam_set_rate(tascam, 48000);
 	if (err < 0) {
 		dev_err(&dev->dev, "TASCAM: failed to set initial rate (%d)\n", err);
-		/* Back to the altsetting we found, so the device stays usable. */
-		usb_set_interface(dev, 1, 0);
 		goto cleanup;
 	}
 
@@ -1250,6 +1300,9 @@ static int tascam_probe(struct usb_interface *intf, const struct usb_device_id *
 					  tascam->midi_in_urb->transfer_dma);
 		usb_free_urb(tascam->midi_in_urb);
 	}
+	/* Give the interface back in its original state if we switched it. */
+	if (alt_set)
+		usb_set_interface(dev, 1, 0);
 	snd_card_free(card);
 	return err;
 }
