@@ -17,10 +17,12 @@ source is what DKMS now builds for every boot (see §7.3 for the
 stock-kernel run after the 2026-12-19 reboot).
 
 A later code review (2026-12-23) found and fixed six more issues in
-`412bf68`; see §8 for the details and the hardware results. Two MIDI
-interfaces are attached and cross-connected (MIDI OUT of each to MIDI IN of
-the other) for two-interface testing. Remaining review items that need
-behaviour changes and hardware tests are listed in §8.3.**
+`412bf68`, then addressed the remaining review items in `e1a55c4` (playback
+underrun silence, period floor, DKMS install paths, `us122ctl` parsing/UI,
+0xFD comment); see §8 for details and hardware results. Two MIDI interfaces
+are attached and cross-connected (MIDI OUT of each to MIDI IN of the other)
+for two-interface testing. The only remaining review item (clock-drift
+compensation, §8.4) needs a long-duration test.**
 
 Commits (oldest → newest, all pushed to `origin/main`):
 
@@ -33,14 +35,16 @@ Commits (oldest → newest, all pushed to `origin/main`):
 | `f5e4c50` | Live-test fix: set `transfer_buffer_length` on the ISO URBs (kills the xhci mismatch WARN flood); HANDOFF.md added |
 | `4532066` | L6: verified MIDI-IN padding on hardware; code comment updated to "verified" |
 | `412bf68` | Review fixes (2026-12-23): `pcm_close` substream-pointer clear, MIDI-IN transient-error resubmit, MIDI-OUT URB kill on close, heap SET_CUR payload + rate serialization, probe alt-0 restore on any post-switch failure, capture u32 casts (see §8) |
+| `e1a55c4` | Review follow-ups (2026-12-23): playback underrun zero-fill, period floor 768 B, DKMS install path/README, `us122ctl` hardening/labels, 0xFD comment (see §8.3) |
 
 - `make` is clean (zero warnings) on `6.12.121+deb13-amd64`,
-  `6.12.122-kasan-kasan` and stock `6.12.122+deb13-amd64`; `412bf68`
+  `6.12.122-kasan-kasan` and stock `6.12.122+deb13-amd64`; `e1a55c4`
   verified clean on stock `6.12.122+deb13-amd64`.
 - §7 live verification complete on 2026-12-18/19 (see §7.1/§7.2);
   stock-kernel smoke test 2026-12-19 (see §7.3); `412bf68` hardware test
-  2026-12-23 (see §8.2).
-- All pushed; `origin/main` is up to date at `412bf68`.
+  2026-12-23 (see §8.2), `e1a55c4` hardware test 2026-12-23 (see §8.3).
+- All pushed; `origin/main` is up to date at `e1a55c4` plus this HANDOFF
+  update.
 
 Kernels / DKMS state:
 
@@ -185,9 +189,17 @@ that lock is a `spin_lock_irq`. Consequences (all now implemented):
   order and change across reboots/replugs). EPs: 0x81 IN / 0x02 OUT iso
   (wMaxPacketSize 78, bInterval 1), 0x83 IN / 0x04 OUT bulk MIDI.
 - **Install-path note (2026-12-23):** on this machine the DKMS-built module
-  lives at `/lib/modules/$(uname -r)/updates/dkms/snd-usb-us122mkii.ko.xz`,
-  not under `extra/` as `dkms.conf`'s `DEST_MODULE_LOCATION` says. Verify the
-  loaded build with `ls -l` on that path (or `dkms status`) after a reload.
+  lives at `/lib/modules/$(uname -r)/updates/dkms/snd-usb-us122mkii.ko.xz`;
+  Debian's `dkms` overrides `DEST_MODULE_LOCATION` to `/updates/dkms`, and
+  `dkms.conf` now declares that path. The manual `build_and_install.sh` copy
+  remains under `extra/us122mkii/`; `README.md` covers uninstalling both.
+  Verify the loaded build with `ls -l` on the `updates/dkms` path (or
+  `dkms status`) after a reload.
+- **Reload script ownership note:** run `./update-reload.sh` as the normal
+  user, not under `sudo`; the script invokes `sudo` itself. Running the whole
+  script with `sudo` runs `make` as root and leaves root-owned build
+  artifacts in the repo (a subsequent user `make` fails on them; `make
+  clean` as the directory owner removes them).
 - `pw-metadata`, `wpctl`, `amidi` installed; PipeWire drop-in
   `~/.config/pipewire/pipewire.conf.d/99-us122mkii.conf` currently pins
   **96000 Hz / 1024 quantum** (set by us122ctl).
@@ -390,7 +402,7 @@ not the KASAN kernel. Getting the fixed driver running there:
   re-selected the TASCAM pro nodes as default sink/source on card
   appearance.
 
-## 8. Review fixes and two-interface bench (2026-12-23, `412bf68`)
+## 8. Review fixes and two-interface bench (2026-12-23, `412bf68` + `e1a55c4`)
 
 Two US-122MKIIs attached (`1-2` and `3-1.3.1`), MIDI OUT of each wired to
 the MIDI IN of the other. Kernel `6.12.122+deb13-amd64`, module reloaded
@@ -447,22 +459,48 @@ via `update-reload.sh` (DKMS copy at `updates/dkms/`).
   modes; device nodes `midiC0D0` / `midiC1D0`). `/tmp` is cleared by
   reboots — recreate it if missing.
 
-### 8.3 Open review items (not yet changed)
+### 8.3 Remaining review items — fixes and results (`e1a55c4`)
 
-- **Multi-URB MIDI-IN:** queue 2–4 MIDI-IN URBs to test whether the 75%
-  burst loss is the driver's single in-flight 9-byte bulk URB or the
-  device's FIFO.
-- **Playback underrun zero-fill:** `playback_complete()` replays stale
-  ring-buffer contents when the app has not supplied data; check
-  `avail`/`appl_ptr` and emit silence on underrun.
+- **Multi-URB MIDI-IN (tested, reverted):** tried 4 in-flight bulk-IN
+  URBs. On card0→card1 the bench improved from ~75% to ~46.6% loss, but
+  the opposite direction stayed at 75%, and parsing showed apparent
+  duplicates/reordering caused by byte loss across packet boundaries. A raw
+  byte trace at 400 and 2000 messages showed the received stream is an
+  in-order subsequence of what was sent (2000-message test: 3003/3000 bytes
+  delivered in each direction, every delivered byte in order). Four URBs
+  therefore do not fix the device/wire burst limit and add complexity, so
+  the single-URB implementation was restored. Final single-URB bench: idle
+  200/200 and 199/200; paced 3000/3000 and 2998/3000; burst 501/2000 each
+  direction (75%, unchanged), no duplicates/reordering.
+- **Playback underrun zero-fill:** `playback_complete()` caps each packet
+  copy to frames the application has actually supplied, comparing
+  `runtime->control->appl_ptr` with the current driver position derived
+  from `status->hw_ptr` plus the frames already consumed in the URB loop;
+  the remainder of the URB buffer stays zero from the existing `memset()`.
+  Hardware check: wrote 300 frames then starved for 400 ms at 44.1/48/96 kHz;
+  ALSA reported `XRUN`, and `prepare` → `write` → `start` → `drain` recovered
+  cleanly at all three rates. Audible/loopback verification of the silence
+  itself was not possible: the two cards' audio I/O are not patched together
+  (1 kHz full-scale playback on card0, capture on both cards showed only
+  low-level input noise, peak <1% FS).
+- **Period floor:** `period_bytes_min = 96 * 8 = 768` bytes (one 1 ms/96 kHz
+  URB in ALSA's 8-byte S32_LE stereo frame). `aplay`/`arecord` requests of
+  16/64/72 frames at 48 kHz were granted 96-frame periods; 128 stayed 128.
+- **DKMS install path:** `dkms.conf` now declares
+  `DEST_MODULE_LOCATION[0]="/updates/dkms"` (what Debian's DKMS actually
+  uses); `README.md` documents uninstalling both the manual `extra/us122mkii`
+  and DKMS `updates/dkms` copies and notes the graph-wide effect of
+  PipeWire's `default.clock.*`/`clock.force-*`.
+- **`us122ctl`:** metadata lookup matches the key literally before
+  extracting the value (no regex dots), status labels rate/latency as
+  PipeWire-global, and failure of `wpctl set-default` is reported. Script
+  syntax checked.
+- **MIDI-IN 0xFD comment:** corrected to state that 0xFD is a reserved
+  MIDI real-time status and data bytes are <0x80, so scanning stops only
+  if a stream actually carries 0xFD (dropping/truncating that packet);
+  still inherent to the UAC1 padding choice.
+
+### 8.4 Open item
+
 - **Clock drift:** playback uses a nominal-rate accumulator, capture uses
   device data; no feedback/drift compensation. Needs a long-duration test.
-- **Period floor:** `period_bytes_min = 64` allows periods below the 1 ms
-  URB cadence; `period_elapsed` fires once per URB.
-- **`us122ctl`:** `write_conf()` pins global PipeWire `default.clock.*`
-  (affects all devices); `sed` parsing of `pw-metadata` is fragile.
-- **Install path:** `dkms.conf` says `/extra`, actual install is
-  `updates/dkms` (see §4).
-- **MIDI-IN 0xFD comment:** 0xFD is a reserved real-time status in MIDI 1.0
-  and data bytes are < 0x80, so the truncation caveat is mostly theoretical;
-  the "cable-select" wording in the code comment is inaccurate.
