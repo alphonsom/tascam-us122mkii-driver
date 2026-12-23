@@ -4,7 +4,7 @@ Working directory: `/home/gibsons/tascam-us122mkii-driver` (git repo, branch `ma
 Single driver source: `us122mkii.c`. Tooling: `us122ctl` (bash TUI),
 `build_and_install.sh`, `dkms-install.sh`, `update-reload.sh`, `Makefile`, `dkms.conf`.
 
-## 1. State of play (2026-12-19)
+## 1. State of play (2026-12-23)
 
 **All code work from the §5 review checklist is committed and pushed
 (`origin/main` up to date), and the §7 live verification passed on the real
@@ -14,7 +14,13 @@ switching. L6 (MIDI-IN 0xFD padding) was the last open item and is now
 verified on hardware via the MIDI loopback (see §5 L6 / §7.2) — the
 checklist is fully closed. The xhci WARN-flood fix is in, and the fixed
 source is what DKMS now builds for every boot (see §7.3 for the
-stock-kernel run after the 2026-12-19 reboot).**
+stock-kernel run after the 2026-12-19 reboot).
+
+A later code review (2026-12-23) found and fixed six more issues in
+`412bf68`; see §8 for the details and the hardware results. Two MIDI
+interfaces are attached and cross-connected (MIDI OUT of each to MIDI IN of
+the other) for two-interface testing. Remaining review items that need
+behaviour changes and hardware tests are listed in §8.3.**
 
 Commits (oldest → newest, all pushed to `origin/main`):
 
@@ -26,13 +32,15 @@ Commits (oldest → newest, all pushed to `origin/main`):
 | `a36197d` | M3 (READ_ONCE), M4 (/extra install path), L1–L9 nits |
 | `f5e4c50` | Live-test fix: set `transfer_buffer_length` on the ISO URBs (kills the xhci mismatch WARN flood); HANDOFF.md added |
 | `4532066` | L6: verified MIDI-IN padding on hardware; code comment updated to "verified" |
+| `412bf68` | Review fixes (2026-12-23): `pcm_close` substream-pointer clear, MIDI-IN transient-error resubmit, MIDI-OUT URB kill on close, heap SET_CUR payload + rate serialization, probe alt-0 restore on any post-switch failure, capture u32 casts (see §8) |
 
-- `make` is clean (zero warnings, zero checkpatch `--strict` findings) on
-  `6.12.121+deb13-amd64`, `6.12.122-kasan-kasan` and stock
-  `6.12.122+deb13-amd64`.
+- `make` is clean (zero warnings) on `6.12.121+deb13-amd64`,
+  `6.12.122-kasan-kasan` and stock `6.12.122+deb13-amd64`; `412bf68`
+  verified clean on stock `6.12.122+deb13-amd64`.
 - §7 live verification complete on 2026-12-18/19 (see §7.1/§7.2);
-  stock-kernel smoke test 2026-12-19 (see §7.3).
-- All pushed; `origin/main` is up to date.
+  stock-kernel smoke test 2026-12-19 (see §7.3); `412bf68` hardware test
+  2026-12-23 (see §8.2).
+- All pushed; `origin/main` is up to date at `412bf68`.
 
 Kernels / DKMS state:
 
@@ -172,10 +180,14 @@ that lock is a `spin_lock_irq`. Consequences (all now implemented):
   is currently the stock build).
 - `dkms` **is** installed; DKMS auto-builds the source at boot for each
   installed kernel (see §1 / §7.3).
-- Device (`0644:8021`) currently at `1-2` (bound interface `1-2:1.1`); dock
-  port `3-1.3.1` also works (both seen across reboots). EPs: 0x81 IN /
-  0x02 OUT iso (wMaxPacketSize 78, bInterval 1), 0x83 IN / 0x04 OUT bulk
-  MIDI.
+- Devices (`0644:8021`) currently attached: one at `1-2` and one at
+  `3-1.3.1` (both on separate xHCI controllers; card numbers follow probe
+  order and change across reboots/replugs). EPs: 0x81 IN / 0x02 OUT iso
+  (wMaxPacketSize 78, bInterval 1), 0x83 IN / 0x04 OUT bulk MIDI.
+- **Install-path note (2026-12-23):** on this machine the DKMS-built module
+  lives at `/lib/modules/$(uname -r)/updates/dkms/snd-usb-us122mkii.ko.xz`,
+  not under `extra/` as `dkms.conf`'s `DEST_MODULE_LOCATION` says. Verify the
+  loaded build with `ls -l` on that path (or `dkms status`) after a reload.
 - `pw-metadata`, `wpctl`, `amidi` installed; PipeWire drop-in
   `~/.config/pipewire/pipewire.conf.d/99-us122mkii.conf` currently pins
   **96000 Hz / 1024 quantum** (set by us122ctl).
@@ -377,3 +389,80 @@ not the KASAN kernel. Getting the fixed driver running there:
 - `make` in the tree is clean against the stock headers; PipeWire
   re-selected the TASCAM pro nodes as default sink/source on card
   appearance.
+
+## 8. Review fixes and two-interface bench (2026-12-23, `412bf68`)
+
+Two US-122MKIIs attached (`1-2` and `3-1.3.1`), MIDI OUT of each wired to
+the MIDI IN of the other. Kernel `6.12.122+deb13-amd64`, module reloaded
+via `update-reload.sh` (DKMS copy at `updates/dkms/`).
+
+### 8.1 Fixes in `412bf68`
+
+- **`pcm_close()` substream-pointer leak:** clear the direction's substream
+  pointer under `tascam->lock` in close as well as in `hw_free()`. A
+  substream opened but never configured skipped `hw_free()`, leaving the
+  pointer set, which kept `__stream_should_stop_locked()` from ever stopping
+  the stream and blocked rate changes with `-EBUSY`.
+- **MIDI-IN silent death:** `tascam_midi_in_complete()` now ends the chain
+  only on teardown errors (`-ENOENT`, `-ECONNRESET`, `-ESHUTDOWN`); other
+  statuses are logged (`dev_err_ratelimited`) and the URB is resubmitted,
+  with the failed packet discarded. Previously any non-zero status returned
+  without resubmitting or logging, ending MIDI input until close/reopen.
+- **MIDI-OUT close race:** `tascam_midi_close()` now clears `midi_output`
+  and kills `midi_out_urb` on output close, so a reopen cannot find an
+  in-flight URB and lose the bytes already taken from rawmidi.
+- **Rate path:** `tascam_set_rate()` heap-allocates the 3-byte SET_CUR
+  payload (stack is not a USB transfer buffer) and takes `stream_mutex`, so
+  concurrent `hw_params` calls cannot interleave rate changes. All three
+  callers (`pcm_hw_params`, `tascam_reset_resume`, probe) call it outside
+  `stream_mutex`.
+- **Probe cleanup:** restores alternate setting 0 on any failure after the
+  alt-1 switch, not only a rate failure.
+- **Capture casts:** byte assembly casts to `u32` before shifting.
+
+### 8.2 Hardware results
+
+- Audio (48 kHz, 24-bit stereo, S32_LE): 3 s captures on both cards full
+  length (1,152,044-byte WAV each); 3 s silent playback on card 0 clean;
+  both PCM streams returned to `closed` afterwards.
+- MIDI, **no audio stream** running (the fix's main behavioural result —
+  previously MIDI did not flow in this state after reload/replug; note a
+  MIDI open still arms the driver's silent ghost stream via `midi_hold`):
+
+  | Test | Direction | Received | Loss | Median latency |
+  |---|---|---|---|---|
+  | Idle, 1 msg / 50 ms (200) | 0→1 | 199/200 | 0.5% | 2.9 ms |
+  | Idle, 1 msg / 50 ms (200) | 1→0 | 200/200 | 0% | 1.5 ms |
+  | Paced ~3 kB/s (3000) | 0→1 | 2999/3000 | 0.03% | 3.4 ms |
+  | Paced ~3 kB/s (3000) | 1→0 | 2999/3000 | 0.03% | 4.1 ms |
+  | Burst, back-to-back (2000) | 0→1 | 500/2000 | 75% | 555 ms (queue) |
+  | Burst, back-to-back (2000) | 1→0 | 501/2000 | 75% | 558 ms (queue) |
+
+  The occasional single dropped message (~1 per 200–3000) is usually the
+  first of a run. A few leading `00` bytes were seen at the receiver when
+  playback started; harmless. Burst loss (75%, i.e. the receiver gets about
+  half the bytes at wire saturation) is unchanged by the fix and looks
+  device-side; the driver still has only one MIDI-IN URB in flight.
+- Bench script: `/tmp/opencode/midi_bench.py` (`latency`, `paced`, `burst`
+  modes; device nodes `midiC0D0` / `midiC1D0`). `/tmp` is cleared by
+  reboots — recreate it if missing.
+
+### 8.3 Open review items (not yet changed)
+
+- **Multi-URB MIDI-IN:** queue 2–4 MIDI-IN URBs to test whether the 75%
+  burst loss is the driver's single in-flight 9-byte bulk URB or the
+  device's FIFO.
+- **Playback underrun zero-fill:** `playback_complete()` replays stale
+  ring-buffer contents when the app has not supplied data; check
+  `avail`/`appl_ptr` and emit silence on underrun.
+- **Clock drift:** playback uses a nominal-rate accumulator, capture uses
+  device data; no feedback/drift compensation. Needs a long-duration test.
+- **Period floor:** `period_bytes_min = 64` allows periods below the 1 ms
+  URB cadence; `period_elapsed` fires once per URB.
+- **`us122ctl`:** `write_conf()` pins global PipeWire `default.clock.*`
+  (affects all devices); `sed` parsing of `pw-metadata` is fragile.
+- **Install path:** `dkms.conf` says `/extra`, actual install is
+  `updates/dkms` (see §4).
+- **MIDI-IN 0xFD comment:** 0xFD is a reserved real-time status in MIDI 1.0
+  and data bytes are < 0x80, so the truncation caveat is mostly theoretical;
+  the "cable-select" wording in the code comment is inaccurate.
