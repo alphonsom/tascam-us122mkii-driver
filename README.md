@@ -93,13 +93,24 @@ Changes apply live (via `pw-metadata`/`wpctl`) and are persisted in
 `~/.config/pipewire/pipewire.conf.d/99-us122mkii.conf`, so they survive a
 PipeWire restart or reboot. No root required. Requires PipeWire + WirePlumber.
 
+**Note:** PipeWire's `default.clock.*` and `clock.force-*` settings are
+graph-wide. The rate and quantum set here apply to every PipeWire audio
+device, not only the TASCAM.
+
 ## Unload / uninstall
 
 ```bash
 sudo rmmod snd-usb-us122mkii
+# if installed with build_and_install.sh:
 sudo rm -rf /lib/modules/$(uname -r)/extra/us122mkii
+# if installed with DKMS (dkms-install.sh / update-reload.sh):
+sudo dkms remove -m snd-usb-us122mkii -v 1.0 --all 2>/dev/null || true
+sudo rm -f /lib/modules/$(uname -r)/updates/dkms/snd-usb-us122mkii.ko*
 sudo depmod -a
 ```
+
+On Debian, DKMS installs to `updates/dkms/` regardless of
+`DEST_MODULE_LOCATION` in `dkms.conf`.
 
 ## Protocol notes
 

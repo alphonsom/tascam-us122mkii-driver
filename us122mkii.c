@@ -238,28 +238,61 @@ static void playback_complete(struct urb *urb)
 		memset(dst, 0, bytes);
 
 		if (tascam->playback_is_running && runtime) {
-			int pos_bytes = frames_to_bytes(runtime, tascam->playback_hw_ptr);
-			int chunk_bytes = frames_to_bytes(runtime, frames);
+			snd_pcm_uframes_t hw_mod =
+				runtime->status->hw_ptr % runtime->buffer_size;
+			snd_pcm_uframes_t hw_delta = tascam->playback_hw_ptr;
+			snd_pcm_sframes_t avail;
+			int copy_frames = frames;
 
-			src = (u32 *)(runtime->dma_area + pos_bytes);
+			if (hw_delta < hw_mod)
+				hw_delta += runtime->buffer_size;
+			hw_delta -= hw_mod;
 
-			if (pos_bytes + chunk_bytes > frames_to_bytes(runtime, runtime->buffer_size))
-				chunk_bytes = frames_to_bytes(runtime, runtime->buffer_size) - pos_bytes;
+			/*
+			 * Only copy what the application has actually supplied;
+			 * the rest of the packet stays zero (memset above), so an
+			 * underrun outputs silence instead of stale ring data.
+			 * status->hw_ptr still points at the last reported
+			 * period boundary, so add the frames already consumed
+			 * in this URB loop to get the current position.  Both
+			 * pointers are in ALSA's extended frame domain; a
+			 * negative result means the application is behind
+			 * (underrun).
+			 */
+			avail = (snd_pcm_sframes_t)
+				(READ_ONCE(runtime->control->appl_ptr) -
+				 (runtime->status->hw_ptr + hw_delta));
+			if (avail < 0)
+				avail = 0;
+			if (avail > runtime->buffer_size)
+				avail = runtime->buffer_size;
+			if (copy_frames > avail)
+				copy_frames = (int)avail;
 
-			int frames1 = bytes_to_frames(runtime, chunk_bytes);
-			for (f = 0; f < frames1; f++) {
-				dst[0] = (src[0] >> 8); dst[1] = (src[0] >> 16); dst[2] = (src[0] >> 24);
-				dst[3] = (src[1] >> 8); dst[4] = (src[1] >> 16); dst[5] = (src[1] >> 24);
-				dst += BYTES_PER_FRAME; src += 2;
-			}
+			if (copy_frames > 0) {
+				int pos_bytes = frames_to_bytes(runtime, tascam->playback_hw_ptr);
+				int chunk_bytes = frames_to_bytes(runtime, copy_frames);
 
-			if (chunk_bytes < frames_to_bytes(runtime, frames)) {
-				src = (u32 *)runtime->dma_area;
-				int frames2 = frames - frames1;
-				for (f = 0; f < frames2; f++) {
+				src = (u32 *)(runtime->dma_area + pos_bytes);
+
+				if (pos_bytes + chunk_bytes > frames_to_bytes(runtime, runtime->buffer_size))
+					chunk_bytes = frames_to_bytes(runtime, runtime->buffer_size) - pos_bytes;
+
+				int frames1 = bytes_to_frames(runtime, chunk_bytes);
+				for (f = 0; f < frames1; f++) {
 					dst[0] = (src[0] >> 8); dst[1] = (src[0] >> 16); dst[2] = (src[0] >> 24);
 					dst[3] = (src[1] >> 8); dst[4] = (src[1] >> 16); dst[5] = (src[1] >> 24);
 					dst += BYTES_PER_FRAME; src += 2;
+				}
+
+				if (chunk_bytes < frames_to_bytes(runtime, copy_frames)) {
+					src = (u32 *)runtime->dma_area;
+					int frames2 = copy_frames - frames1;
+					for (f = 0; f < frames2; f++) {
+						dst[0] = (src[0] >> 8); dst[1] = (src[0] >> 16); dst[2] = (src[0] >> 24);
+						dst[3] = (src[1] >> 8); dst[4] = (src[1] >> 16); dst[5] = (src[1] >> 24);
+						dst += BYTES_PER_FRAME; src += 2;
+					}
 				}
 			}
 
@@ -536,7 +569,14 @@ static int pcm_open(struct snd_pcm_substream *substream)
 		.rate_min = 44100, .rate_max = 96000,
 		.channels_min = 2, .channels_max = 2,
 		.buffer_bytes_max = 1024 * 1024,
-		.period_bytes_min = 64,
+		/*
+		 * One URB is 8 iso packets = 1 ms = 96 frames at 96 kHz.
+		 * ALSA S32_LE stereo is 8 bytes/frame (not the 6-byte wire
+		 * frame), so the floor is 96 * 8 = 768 bytes.  Periods
+		 * shorter than that cannot be serviced by the completion
+		 * cadence and only add wakeups.
+		 */
+		.period_bytes_min = 96 * 8,
 		.period_bytes_max = 1024 * 1024,
 		.periods_min = 2, .periods_max = 1024,
 	};
@@ -910,11 +950,13 @@ static void tascam_midi_in_complete(struct urb *urb)
 		 * The device pads the data bytes with 0xFD (the UAC1
 		 * "unused data byte") and always sends full 9-byte
 		 * packets, byte 8 being a 0x00 marker - verified against
-		 * hardware via the MIDI loopback.  A packet whose *first
-		 * data byte* is a legitimate 0xFD (cable-select) is
-		 * dropped, and a 0xFD inside the payload truncates the
-		 * message: inherent to UAC1's 0xFD padding choice, not
-		 * fixable in the driver.
+		 * hardware via the MIDI loopback.  Scanning for the first
+		 * 0xFD strips the padding.  MIDI data bytes are < 0x80
+		 * and 0xFD is a reserved real-time status, so this only
+		 * misbehaves if a stream actually carries 0xFD: the packet
+		 * is then dropped or truncated at that byte.  That is
+		 * inherent to UAC1's 0xFD padding choice and not fixable in
+		 * the driver.
 		 */
 		while (len < MIDI_DATA_BYTES && ((u8 *)urb->transfer_buffer)[len] != MIDI_PAD_BYTE)
 			len++;

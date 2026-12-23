@@ -13,6 +13,10 @@
 # Changes are applied live (pw-metadata / wpctl) and persisted in a PipeWire
 # drop-in config so they survive a restart or reboot. No root required.
 #
+# NOTE: PipeWire's default.clock.* keys and clock.force-* are graph-wide, so
+# the rate and latency set here apply to every PipeWire audio device, not
+# just the TASCAM.
+#
 set -u
 
 RATES=(44100 48000 88200 96000)
@@ -37,7 +41,11 @@ sink_is_default() { _sink_line | grep -q '\*'; }
 # --- pipewire settings ------------------------------------------------------
 
 pw_get() { # key -> value
-	pw-metadata -n settings 2>/dev/null | sed -nE "s/.*key:'$1' value:'([^']*)'.*/\1/p" | tail -1
+	local line
+	# Match the key literally (it contains dots), then pull the value.
+	line="$(pw-metadata -n settings 2>/dev/null | grep -F "key:'$1' " | tail -1)"
+	[ -n "$line" ] || return 0
+	printf '%s\n' "$line" | sed -E "s/.* value:'([^']*)'.*/\1/"
 }
 
 effective_rate() {
@@ -118,8 +126,8 @@ status_screen() {
 	else
 		printf "  Device      : ${c_ylw}not detected${c_rst} (plug it in / load the driver)\n"
 	fi
-	printf "  Sample rate : ${c_bold}%s${c_rst} Hz\n" "${r:-?}"
-	printf "  Latency     : ${c_bold}%s${c_rst} frames  ${c_dim}(%s ms/period)${c_rst}\n" "${q:-?}" "$ms"
+	printf "  Sample rate : ${c_bold}%s${c_rst} Hz ${c_dim}(PipeWire global)${c_rst}\n" "${r:-?}"
+	printf "  Latency     : ${c_bold}%s${c_rst} frames  ${c_dim}(%s ms/period, global)${c_rst}\n" "${q:-?}" "$ms"
 	printf "  Default dev : %s\n" "$def"
 	if [ -f "$CONF_FILE" ]; then
 		printf "  Persisted   : ${c_grn}yes${c_rst}  ${c_dim}(%s)${c_rst}\n" "$CONF_FILE"
@@ -161,9 +169,19 @@ while true; do
 		d)
 			if device_present; then
 				si="$(sink_id)"; so="$(source_id)"
-				[ -n "$si" ] && wpctl set-default "$si" >/dev/null 2>&1
-				[ -n "$so" ] && wpctl set-default "$so" >/dev/null 2>&1
-				echo "  TASCAM set as default sink + source"; sleep 1
+				ok=yes
+				if [ -n "$si" ]; then
+					wpctl set-default "$si" >/dev/null 2>&1 || ok=no
+				fi
+				if [ -n "$so" ]; then
+					wpctl set-default "$so" >/dev/null 2>&1 || ok=no
+				fi
+				if [ "$ok" = "yes" ]; then
+					echo "  TASCAM set as default sink + source"
+				else
+					echo "  failed to set default device (wpctl error)"
+				fi
+				sleep 1
 			else
 				echo "  device not detected"; sleep 1
 			fi
